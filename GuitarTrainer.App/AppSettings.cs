@@ -4,7 +4,7 @@ using GuitarTrainer.Core;
 
 namespace GuitarTrainer.App;
 
-/// <summary>設定と自己ベストの永続化(guitar_trainer/settings.json)。</summary>
+/// <summary>設定と自己ベストをプロジェクトルートの settings.json に永続化する。</summary>
 public sealed class AppSettings
 {
     public int LatencyMs { get; set; } = 80;

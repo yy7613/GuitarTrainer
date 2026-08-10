@@ -1,6 +1,6 @@
 namespace GuitarTrainer.Core;
 
-/// <summary>songs/ と cache/ の場所解決。exe から上へたどって guitar_trainer 直下を探す。</summary>
+/// <summary>songs/ と cache/ の場所解決。exe から上へたどってプロジェクトルートを探す。</summary>
 public static class ProjectPaths
 {
     static string? _root;

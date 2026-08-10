@@ -276,7 +276,7 @@ static int Analyze(string file, bool print)
     return 0;
 }
 
-/// <summary>測定ツールは必ず合成波で自己検証する(docs/WIKI.md の掟)。</summary>
+/// <summary>測定ツールを正解既知の合成波で自己検証する。</summary>
 static class SelfTest
 {
     static int _failed;
@@ -289,6 +289,7 @@ static class SelfTest
         TestSlidingMedian();
         TestStftRoundtrip();
         TestWsola();
+        TestAnalysisConstraints();
         TestChordShapes();
         TestAmp();
         TestGuide();
@@ -446,6 +447,29 @@ static class SelfTest
         var mid = new ReadOnlySpan<float>(outBuf, total / 2, 2048);
         var (f0, _, _) = det.Detect(mid);
         Check(Math.Abs(f0 - 440) < 5, "ピッチは 440Hz のまま", $"→ {f0:F1}Hz");
+    }
+
+    static void TestAnalysisConstraints()
+    {
+        Console.WriteLine("解析対象時間:");
+
+        static bool IsAccepted(double seconds)
+        {
+            try
+            {
+                AnalysisConstraints.ValidateDuration(seconds);
+                return true;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+        }
+
+        Check(!IsAccepted(0.999), "1秒未満を拒否");
+        Check(IsAccepted(1.0), "1秒を許可");
+        Check(IsAccepted(AnalysisConstraints.MaxDurationSeconds), "20分を許可");
+        Check(!IsAccepted(AnalysisConstraints.MaxDurationSeconds + 0.001), "20分超を拒否");
     }
 
     static void TestAmp()

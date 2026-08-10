@@ -37,7 +37,7 @@ Player が `GetPosition()`(実際に鳴った位置)から逆引き補間する�
 | ロック | 役割 | 規則 |
 |---|---|---|
 | WSOLA `_sync` | 合成処理 | **PositionMap はロックを離してから発火**(Read 末尾でまとめて) |
-| Player `_sync` | ライフサイクル(Load/Seek/Play/出力切替) | UI系スレッドのみが取る |
+| Player `_sync` | ライフサイクル(Load/Seek/Play/出力切替) | UIまたは `Task.Run` のワーカースレッドが取得。**WSOLA `_sync` / `_mapLock` を保持したまま取得しない** |
 | Player `_mapLock` | 位置対応表のみ | **リーフロック。保持中に他のロックを取らない** |
 
 違反すると再生開始直後(対応表が空の瞬間)に UI と再生スレッドが相互待ちで固まる(v1で実際に発生)。

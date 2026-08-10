@@ -1,5 +1,6 @@
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
+using GuitarTrainer.Core.Analysis;
 
 namespace GuitarTrainer.Core.Audio;
 
@@ -28,7 +29,7 @@ public static class AudioDecoder
             Array.Copy(buf, c, n);
             chunks.Add(c);
             total += n;
-            if (total > (long)targetSr * 60 * 20)
+            if (total > (long)targetSr * AnalysisConstraints.MaxDurationSeconds)
                 throw new InvalidOperationException("20分を超える音源は解析対象外です");
         }
         var y = new float[total];

@@ -21,8 +21,7 @@ public static class SongAnalyzer
         progress?.Invoke(0.03, "読み込み中…");
         var y = AudioDecoder.DecodeMono(path, Sr);
         double duration = (double)y.Length / Sr;
-        if (duration < 1.0)
-            throw new InvalidOperationException("1秒未満の音源は解析できません");
+        AnalysisConstraints.ValidateDuration(duration);
 
         progress?.Invoke(0.10, "STFT 計算中…");
         var stft = Stft.Compute(y, Sr, 2048, Hop, 2048);
