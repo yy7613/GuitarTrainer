@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="GuitarTrainer.App/GuitarTrainer.App.csproj" />
+  <Project Path="GuitarTrainer.Cli/GuitarTrainer.Cli.csproj" />
+  <Project Path="GuitarTrainer.Core/GuitarTrainer.Core.csproj" />
+</Solution>

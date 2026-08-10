@@ -1,0 +1,11 @@
+bin/
+obj/
+cache/
+settings.json
+# ローカルの音源は公開リポジトリに含めない（フォルダ維持用の .gitkeep のみ追跡）
+songs/*
+!songs/.gitkeep
+.vs/
+.idea/
+*.user
+*.suo

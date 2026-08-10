@@ -1,0 +1,12 @@
+<Project>
+  <!--
+    Release ビルドの成果物を guitar_trainer\bin\ に集約する。
+    bin\GuitarTrainer.exe(本体)/ bin\GuitarTrainer.Cli.exe(診断・解析CLI)
+    Debug は従来どおり各プロジェクトの bin\Debug\ (IDE デバッグ用に分離)。
+  -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <OutputPath>$(MSBuildThisFileDirectory)bin\</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+  </PropertyGroup>
+</Project>
