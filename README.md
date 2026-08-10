@@ -98,10 +98,6 @@ cache/                解析結果と生成した練習音源（Git 管理対象
 - [UI と練習ガイド](docs/07-ui.md)
 - [テストと診断](docs/08-testing.md)
 
-## コントリビュート
-
-不具合報告や改善提案を歓迎します。開発時の確認手順は [CONTRIBUTING.md](CONTRIBUTING.md) を参照してください。
-
 ## ライセンス
 
 このプロジェクトは [MIT License](LICENSE) のもとで公開されています。
