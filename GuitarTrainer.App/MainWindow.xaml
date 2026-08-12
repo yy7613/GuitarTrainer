@@ -50,7 +50,7 @@
         <TextBlock Text="難易度" Style="{StaticResource DimLabel}" Margin="14,0,4,0"/>
         <ComboBox x:Name="diffBox" Width="84" VerticalAlignment="Center"
                   SelectionChanged="DiffBox_SelectionChanged"
-                  ToolTip="優しい=音数少なめ・判定ゆるめ / 難しい=判定シビア・スコア1.5倍">
+                  ToolTip="優しい=拍中心の簡単譜面・自然な運指・判定ゆるめ / 難しい=原譜・判定シビア・スコア1.5倍">
           <ComboBoxItem Content="優しい" Tag="easy"/>
           <ComboBoxItem Content="普通" Tag="normal" IsSelected="True"/>
           <ComboBoxItem Content="難しい" Tag="hard"/>

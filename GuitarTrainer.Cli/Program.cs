@@ -291,6 +291,7 @@ static class SelfTest
         TestWsola();
         TestAnalysisConstraints();
         TestChordShapes();
+        TestDifficultyFilter();
         TestAmp();
         TestGuide();
         Console.WriteLine(_failed == 0 ? "\nすべて OK" : $"\nNG {_failed} 件");
@@ -517,21 +518,75 @@ static class SelfTest
     static void TestChordShapes()
     {
         Console.WriteLine("コードフォーム辞書:");
-        bool ok = true;
-        for (int pc = 0; pc < 12 && ok; pc++)
+        bool tonesOk = true, fingeringOk = true;
+        for (int pc = 0; pc < 12; pc++)
         {
             foreach (var q in new[] { "maj", "min" })
             {
                 var frets = ChordShapes.ShapeFor(pc, q);
+                var fingers = ChordShapes.FingersFor(pc, q);
                 int third = (pc + (q == "min" ? 3 : 4)) % 12;
                 var allowed = new HashSet<int> { pc, third, (pc + 7) % 12 };
                 var pcs = new HashSet<int>();
                 for (int s = 0; s < 6; s++)
                     if (frets[s] >= 0) pcs.Add((MusicNames.OpenStrings[s] + frets[s]) % 12);
-                if (!pcs.IsSubsetOf(allowed) || !pcs.Contains(pc)) ok = false;
+                if (!pcs.IsSubsetOf(allowed) || !pcs.Contains(pc)) tonesOk = false;
+                if (!ChordShapes.IsNaturalShape(frets, fingers)) fingeringOk = false;
             }
         }
-        Check(ok, "全24フォームが構成音のみ&ルート含む");
+        Check(tonesOk, "全24フォームが構成音のみ&ルート含む");
+        Check(fingeringOk, "全24フォームが4フレット・4本指内の自然なまとまり");
+        Check(!ChordShapes.IsNaturalShape([1, 7, -1, -1, -1, -1], [1, 4, 0, 0, 0, 0]),
+              "離れすぎたフォームを拒否");
+    }
+
+    static void TestDifficultyFilter()
+    {
+        Console.WriteLine("優しい譜面:");
+        const double beat = 0.375; // 160 BPM: 優しいでは2拍に1音
+        var original = new AnalysisResult
+        {
+            File = "difficulty-test.wav",
+            Duration = 4.2,
+            Tempo = 160,
+            Beats = Enumerable.Range(0, 12).Select(i => i * beat).ToArray(),
+            Bars = [0, 1.5, 3.0],
+            Tuning = MusicNames.OpenStrings.Select(MusicNames.NoteName).ToArray(),
+            Notes = Enumerable.Range(0, 11).Select(i => new NoteEvent
+            {
+                T = i * beat + 0.035,
+                D = 0.22,
+                Midi = 60 + i % 5,
+                StringIndex = 0,
+                Fret = 19,
+                Name = "source",
+            }).ToList(),
+            Chords =
+            [
+                new() { Start = 0, End = 0.75, Label = "C", Root = 0, Quality = "maj", Frets = [19, 19, 19, 19, 19, 19] },
+                new() { Start = 0.75, End = 1.5, Label = "G", Root = 7, Quality = "maj", Frets = [19, 19, 19, 19, 19, 19] },
+                new() { Start = 1.5, End = 2.25, Label = "Am", Root = 9, Quality = "min", Frets = [19, 19, 19, 19, 19, 19] },
+                new() { Start = 2.25, End = 4.2, Label = "F", Root = 5, Quality = "maj", Frets = [19, 19, 19, 19, 19, 19] },
+            ],
+        };
+
+        var hard = DifficultyFilter.Apply(original, Difficulty.Hard);
+        var easy = DifficultyFilter.Apply(original, Difficulty.Easy);
+
+        Check(ReferenceEquals(hard, original), "難しいは原譜をそのまま使用");
+        Check(easy.Notes.Count <= 6 && easy.Notes.Count < original.Notes.Count,
+              "高速曲を2拍1音まで間引く", $"{original.Notes.Count}→{easy.Notes.Count}");
+        Check(easy.Notes.All(n => easy.Beats.Any(b => Math.Abs(b - n.T) < 0.001)),
+              "ノートを検出拍へ整列");
+        Check(easy.Notes.All(n => n.Fret is >= 0 and <= MusicNames.MaxFret &&
+                                n.Midi == MusicNames.OpenStrings[n.StringIndex] + n.Fret),
+              "簡略化後の運指を再配置");
+        Check(easy.Chords.All(c => ChordShapes.IsNaturalShape(
+                  c.Frets, ChordShapes.FingersFor(c.Root, c.Quality))),
+              "コードを自然なフォームへ正規化");
+        Check(original.Notes.All(n => n.Fret == 19 && n.Name == "source") &&
+              original.Chords.All(c => c.Frets.All(f => f == 19)),
+              "原譜データを変更しない");
     }
 }
 
