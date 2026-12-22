@@ -4,7 +4,9 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
-using GuitarTrainer.App.Game;
+using GuitarTrainer.Core.Audio.Effects;
+using GuitarTrainer.Core.Game;
+using GuitarTrainer.Core.Learning;
 using GuitarTrainer.Core;
 using GuitarTrainer.Core.Analysis;
 using GuitarTrainer.Core.Audio;
@@ -13,7 +15,7 @@ namespace GuitarTrainer.App;
 
 public partial class MainWindow : Window
 {
-    static readonly string[] AudioExts = [".mp3", ".wav", ".m4a", ".aac", ".wma", ".aiff", ".aif"];
+    static readonly string[] AudioExts = [".mp3", ".wav", ".m4a", ".aac", ".wma", ".aiff", ".aif", ".flac", ".mp4"];
 
     readonly InputEngine _input = new();
     readonly Player _player = new();
@@ -21,7 +23,13 @@ public partial class MainWindow : Window
     readonly AppSettings _settings = AppSettings.Load();
 
     AnalysisResult? _analysisFull;   // 解析そのまま
-    AnalysisResult? _analysis;       // 難易度フィルタ適用後(画面と判定はこちら)
+    AnalysisResult? _analysis;       // 難易度フィルタ・移調の適用後(画面と判定はこちら)
+    int _shift;                      // 移調(半音)
+    PracticeReport? _report;
+    readonly Progress _progress = Progress.Load();
+    Lesson? _lesson;                 // 練習中のレッスン(曲・練習メニューでは null)
+    int _lessonBpm;
+    double _practiced;               // まだ記録していない練習秒数
     GameSession? _session;
     Difficulty _difficulty = Difficulty.Normal;
     string? _songName;
@@ -32,6 +40,7 @@ public partial class MainWindow : Window
     bool _analyzing;
     bool _modeGuard;
     bool _seekGuard;
+    readonly bool _uiReady;   // XAML の初期値で発火するイベントが、保存済みの設定を上書きしないように
 
     sealed record SongItem(string Name, bool Analyzed)
     {
@@ -43,9 +52,15 @@ public partial class MainWindow : Window
         public override string ToString() => Name;
     }
 
+    sealed record Choice<T>(T Value, string Name)
+    {
+        public override string ToString() => Name;
+    }
+
     public MainWindow()
     {
         InitializeComponent();
+        _uiReady = true;
         _latency = _settings.LatencyMs / 1000.0;
         latencySlider.Value = _settings.LatencyMs;
         latencyText.Text = $"{_settings.LatencyMs}ms";
@@ -63,13 +78,24 @@ public partial class MainWindow : Window
         };
         foreach (ComboBoxItem it in diffBox.Items)
             if ((string)it.Tag == _settings.Difficulty) { diffBox.SelectedItem = it; break; }
-        foreach (ComboBoxItem it in ampBox.Items)
-            if ((string)it.Tag == _settings.AmpPreset) { ampBox.SelectedItem = it; break; }
+        if (_settings.Board != null) _monitor.Board.Apply(_settings.Board);
+        SelectAmp(_settings.AmpPreset);
+        boardView.Edited += BoardEdited;
+        boardView.PresetChosen += ApplyBoardPreset;
+        boardView.DemoToggled += ToggleDemo;
+        lessonView.ToneChosen += ApplyBoardPreset;
         _input.BlockAvailable += (buf, n) => _monitor.Feed(buf, n);
-        guideBox.ItemsSource = PracticeExercises.All;
-        guideBox.SelectedIndex = 0;
+        foreach (ComboBoxItem it in targetBox.Items)
+            if ((string)it.Tag == _settings.Target) { targetBox.SelectedItem = it; break; }
+        scaleCheck.IsChecked = _settings.ShowScale;
+        pitchBox.ItemsSource = Enumerable.Range(-6, 13).Reverse().Select(k => new Choice<int>(k, $"{k:+0;-0;±0}")).ToList();
+        SelectShift(0);
+        InitGuideBoxes();
 
-        SetMode(_settings.Mode);
+        lessonView.Start += async (l, bpm) => await StartLessonAsync(l, bpm);
+        lessonView.GoalChanged += SaveProgress;
+        // 初めての人はレッスンから。以後は前回の画面
+        SetMode(Progress.Exists ? _settings.Mode : "lesson");
         RefreshDevices();
         RefreshSongs(keepSelection: false);
 
@@ -78,6 +104,7 @@ public partial class MainWindow : Window
         Closing += (_, _) =>
         {
             SaveSettings();
+            SaveProgress();
             _monitor.Dispose();
             _input.Dispose();
             _player.Dispose();
@@ -111,10 +138,15 @@ public partial class MainWindow : Window
 
     async Task SelectSongAsync(string name)
     {
+        if (!_analyzing) analyzeMsg.Text = "";
         _songName = name;
+        _lesson = null;
         _settings.LastSong = name;
-        _analysis = null;
+        _analysis = _analysisFull = null;
         _session = null;
+        exportBtn.IsEnabled = false;
+        SelectShift(_settings.Transpose.GetValueOrDefault(name));
+        pitchBox.IsEnabled = true;
         _loopA = _loopB = null;
         loopText.Text = "";
         resultOverlay.Visibility = Visibility.Collapsed;
@@ -125,7 +157,9 @@ public partial class MainWindow : Window
         {
             // デコーダー/出力デバイスの初期化は UI(STA)スレッドを避ける
             string path = Path.Combine(ProjectPaths.Songs, name);
-            await Task.Run(() => _player.Load(path));
+            int pitch = _shift;
+            await Task.Run(() => { _player.PitchSemitones = pitch; _player.Load(path); });
+            if (_songName != name) return;   // 読み込み中に別の曲が選ばれた
             seekSlider.Maximum = Math.Max(1, _player.Duration);
             playBtn.IsEnabled = true;
         }
@@ -147,9 +181,17 @@ public partial class MainWindow : Window
             _analysisFull = AnalysisResult.FromJson(
                 File.ReadAllText(ProjectPaths.CachePathFor(name)));
             ApplyDifficulty();
-            Status($"解析済み: テンポ {_analysisFull.Tempo} BPM / " +
+            exportBtn.IsEnabled = true;
+            if (_analysisFull.IsOutdated)
+            {
+                Status("以前のバージョンで解析した譜面です。「解析」を押し直すと、音の拾い方・コード・調の精度が上がります。");
+                return;
+            }
+            Status($"解析済み: テンポ {_analysisFull.Tempo} BPM / 調 {TabWriter.KeyText(_analysis!)} / " +
                    $"コード {_analysis!.Chords.Count} 区間 / ノート {_analysis.Notes.Count} 個" +
-                   $"({DiffLabel()})");
+                   $"({DiffLabel()})" +
+                   (Math.Abs(_analysisFull.TuningCents) >= 15
+                       ? $" ⚠ 音源のチューニングが {_analysisFull.TuningCents:+0;-0} セントずれています" : ""));
         }
         catch (Exception ex)
         {
@@ -160,7 +202,8 @@ public partial class MainWindow : Window
     void ApplyDifficulty()
     {
         if (_analysisFull == null) return;
-        _analysis = DifficultyFilter.Apply(_analysisFull, _difficulty);
+        // 移調は最後。間引いた後の運指を「元の形」として横にずらす
+        _analysis = Transposer.Apply(DifficultyFilter.Apply(_analysisFull, _difficulty), _shift);
         _session = new GameSession(_analysis, _difficulty);
         _lastChordKey = "?";
         UpdateScoreUI();
@@ -175,7 +218,7 @@ public partial class MainWindow : Window
 
     void DiffBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (diffBox.SelectedItem is not ComboBoxItem { Tag: string tag }) return;
+        if (!_uiReady || diffBox.SelectedItem is not ComboBoxItem { Tag: string tag }) return;
         _settings.Difficulty = tag;
         _difficulty = tag switch
         {
@@ -191,23 +234,27 @@ public partial class MainWindow : Window
         }
     }
 
-    async void AnalyzeBtn_Click(object sender, RoutedEventArgs e)
+    async void AnalyzeBtn_Click(object sender, RoutedEventArgs e) => await AnalyzeAsync();
+
+    async Task AnalyzeAsync()
     {
         if (_songName is not string name || _analyzing) return;
         _analyzing = true;
-        analyzeBtn.IsEnabled = false;
+        analyzeBtn.IsEnabled = openBtn.IsEnabled = false;
         analyzeProgress.Visibility = Visibility.Visible;
+        var target = Enum.Parse<TranscribeTarget>(_settings.Target);
         try
         {
             var progress = new Progress<(double Ratio, string Msg)>(p =>
             {
+                if (!_analyzing) return;
                 analyzeProgress.Value = p.Ratio;
                 analyzeMsg.Text = p.Msg;
             });
             await Task.Run(() => SongAnalyzer.AnalyzeCached(name,
                 (r, m) => ((IProgress<(double, string)>)progress).Report((r, m)),
-                force: ProjectPaths.IsAnalyzed(name)));
-            LoadResult(name);
+                force: ProjectPaths.IsAnalyzed(name), target));
+            if (_songName == name) LoadResult(name);
             RefreshSongs(keepSelection: true);
         }
         catch (Exception ex)
@@ -217,11 +264,118 @@ public partial class MainWindow : Window
         finally
         {
             _analyzing = false;
-            analyzeBtn.IsEnabled = true;
+            analyzeBtn.IsEnabled = openBtn.IsEnabled = true;
             analyzeProgress.Visibility = Visibility.Collapsed;
             analyzeMsg.Text = "";
         }
     }
+
+    void TargetBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_uiReady || targetBox.SelectedItem is not ComboBoxItem { Tag: string tag } || tag == _settings.Target) return;
+        _settings.Target = tag;
+        if (_analysisFull is { IsExercise: false }) Status("「解析」を押すと、選んだ起こし方で TAB を作り直します。");
+    }
+
+    // ---------------------------------------------------------------- 音源の取り込み
+
+    async void OpenBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "TAB に起こす音源を選ぶ",
+            Filter = "音源|" + string.Join(";", AudioExts.Select(x => "*" + x)) + "|すべてのファイル|*.*",
+        };
+        if (dlg.ShowDialog(this) == true) await ImportAsync(dlg.FileName);
+    }
+
+    static string? DroppedAudio(DragEventArgs e) =>
+        (e.Data.GetData(DataFormats.FileDrop) as string[])?
+            .FirstOrDefault(p => AudioExts.Contains(Path.GetExtension(p).ToLowerInvariant()));
+
+    void Window_DragOver(object sender, DragEventArgs e)
+    {
+        e.Effects = !_analyzing && DroppedAudio(e) != null ? DragDropEffects.Copy : DragDropEffects.None;
+        e.Handled = true;
+    }
+
+    async void Window_Drop(object sender, DragEventArgs e)
+    {
+        if (!_analyzing && DroppedAudio(e) is string path) await ImportAsync(path);
+    }
+
+    /// <summary>songs/ へコピーして選択し、そのまま解析まで行う。元のファイルには触れない。</summary>
+    async Task ImportAsync(string source)
+    {
+        try
+        {
+            Status($"「{Path.GetFileName(source)}」を取り込み中…");
+            string name = await Task.Run(() => SongLibrary.Import(source));
+            RefreshSongs(keepSelection: true);
+            if (songBox.Items.Cast<SongItem>().FirstOrDefault(s => s.Name == name) is not { } item)
+            {
+                Status($"取り込んだ「{name}」は対応していない形式です", error: true);
+                return;
+            }
+            // 選択イベントに任せると完了を待てないので、先に読み込んでから選択を合わせる
+            await SelectSongAsync(name);
+            songBox.SelectedItem = item;
+            if (playBtn.IsEnabled && !ProjectPaths.IsAnalyzed(name)) await AnalyzeAsync();
+        }
+        catch (Exception ex)
+        {
+            Status($"取り込みに失敗: {ex.Message}", error: true);
+        }
+    }
+
+    void ExportBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_analysis is not { } a) return;
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "TAB を保存",
+            Filter = "テキスト|*.txt",
+            FileName = Path.GetFileNameWithoutExtension(_songName) + (_shift != 0 ? $" ({_shift:+0;-0})" : "") + " TAB.txt",
+        };
+        if (dlg.ShowDialog(this) != true) return;
+        try
+        {
+            File.WriteAllText(dlg.FileName, TabWriter.Write(a));
+            Status($"TAB を保存しました: {dlg.FileName}(等幅フォントで開いてください)");
+        }
+        catch (Exception ex)
+        {
+            Status($"TAB の保存に失敗: {ex.Message}", error: true);
+        }
+    }
+
+    // ---------------------------------------------------------------- 移調・スケール表示
+
+    void SelectShift(int k)
+    {
+        _shift = Math.Clamp(k, -6, 6);
+        pitchBox.SelectedItem = pitchBox.Items.Cast<Choice<int>>().First(c => c.Value == _shift);
+    }
+
+    async void PitchBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (pitchBox.SelectedItem is not Choice<int> c || c.Value == _shift) return;
+        _shift = c.Value;
+        if (_songName is string name)
+        {
+            if (_shift == 0) _settings.Transpose.Remove(name);
+            else _settings.Transpose[name] = _shift;
+        }
+        ApplyDifficulty();
+        if (_analysis != null)
+            Status($"移調 {_shift:+0;-0;±0}: 調 {TabWriter.KeyText(_analysis)}(曲の音も一緒に変わります)");
+        int pitch = _shift;
+        try { await Task.Run(() => _player.PitchSemitones = pitch); }
+        catch (Exception ex) { Status($"移調に失敗: {ex.Message}", error: true); }
+    }
+
+    void ScaleCheck_Click(object sender, RoutedEventArgs e) =>
+        _settings.ShowScale = scaleCheck.IsChecked == true;
 
     async void DemoBtn_Click(object sender, RoutedEventArgs e)
     {
@@ -242,16 +396,71 @@ public partial class MainWindow : Window
 
     // ---------------------------------------------------------------- 練習ガイド
 
+    void InitGuideBoxes()
+    {
+        guideKeyBox.ItemsSource = Enumerable.Range(0, 12)
+            .Select(k => new Choice<int>(k, new MusicKey(k, false).Spell(k))).ToList();
+        guideKeyBox.SelectedIndex = MusicKey.Mod12(_settings.GuideTonic);
+        guideFormBox.ItemsSource = Enum.GetValues<FretForm>().Select(f => new Choice<FretForm>(f, ScaleForms.Name(f))).ToList();
+        guideFormBox.SelectedIndex = Enum.TryParse<FretForm>(_settings.GuideForm, out var form) ? (int)form : 1;
+        guidePatternBox.ItemsSource = Enum.GetValues<ScalePattern>().Select(p => new Choice<ScalePattern>(p, ScaleForms.Name(p))).ToList();
+        guidePatternBox.SelectedIndex = Enum.TryParse<ScalePattern>(_settings.GuidePattern, out var pat) ? (int)pat : 0;
+        guideBox.ItemsSource = PracticeExercises.All;
+        guideBox.SelectedItem = PracticeExercises.All.FirstOrDefault(d => d.Id == _settings.GuideId) ?? PracticeExercises.All[0];
+    }
+
+    void GuideBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (guideBox.SelectedItem is not ExerciseDef def) return;
+        guideKeyPanel.Visibility = def.UsesKey ? Visibility.Visible : Visibility.Collapsed;
+        guideFormPanel.Visibility = def.Scale != null ? Visibility.Visible : Visibility.Collapsed;
+        guideDesc.Text = def.Desc;
+    }
+
     async void GuideStartBtn_Click(object sender, RoutedEventArgs e)
     {
         if (guideBox.SelectedItem is not ExerciseDef def) return;
         int bpm = int.Parse((string)((ComboBoxItem)guideBpmBox.SelectedItem).Content);
+        var opt = new ExerciseOptions(bpm, ((Choice<int>)guideKeyBox.SelectedItem).Value,
+            ((Choice<FretForm>)guideFormBox.SelectedItem).Value,
+            ((Choice<ScalePattern>)guidePatternBox.SelectedItem).Value);
+        (_settings.GuideId, _settings.GuideTonic) = (def.Id, opt.Tonic);
+        (_settings.GuideForm, _settings.GuidePattern) = (opt.Form.ToString(), opt.Pattern.ToString());
+        string key = def.Scale != null ? $"guide {def.Id} {opt.Tonic} {opt.Form} {opt.Pattern} {bpm}"
+                   : def.UsesKey ? $"guide {def.Id} {opt.Tonic} {bpm}"
+                   : $"guide {def.Id} {bpm}";
+        await StartExerciseAsync(() => PracticeExercises.Generate(def, opt), key, def.Kind == ExerciseKind.Chord, null, bpm, def.Desc);
+    }
+
+    // ---------------------------------------------------------------- レッスン
+
+    async Task StartLessonAsync(Lesson l, int bpm)
+    {
+        if (!_input.Running) await StartInputAsync();   // 初心者が「入力開始」を忘れても採点されるように
+        await StartExerciseAsync(() => LessonBuilder.Build(l, bpm), $"lesson {l.Id} {bpm}", l.IsChordLesson, l, bpm, l.Goal);
+    }
+
+    bool _starting;
+
+    /// <summary>その場で作る譜面(練習メニュー・レッスン)を読み込んで再生を始める。</summary>
+    async Task StartExerciseAsync(Func<(AnalysisResult Result, string WavPath)> generate, string key, bool chord,
+                                  Lesson? lesson, int bpm, string desc)
+    {
+        if (_starting) return;
+        _starting = true;
         guideStartBtn.IsEnabled = false;
         try
         {
-            var (result, wavPath) = await Task.Run(() => PracticeExercises.Generate(def, bpm));
-            songBox.SelectedIndex = -1;      // 曲選択を解除(ガイド練習中)
-            _songName = $"guide {def.Id} {bpm}";
+            var (result, wavPath) = await Task.Run(() =>
+            {
+                _player.Unload();   // 同じメニューの wav を再生中だと上書きできない
+                return generate();
+            });
+            songBox.SelectedIndex = -1;      // 曲選択を解除
+            _songName = key;
+            (_lesson, _lessonBpm) = (lesson, bpm);
+            SelectShift(0);                  // キーはメニュー側で選ぶ
+            pitchBox.IsEnabled = false;
             _analysisFull = result;
             ApplyDifficulty();
             _loopA = _loopB = null;
@@ -259,25 +468,74 @@ public partial class MainWindow : Window
             resultOverlay.Visibility = Visibility.Collapsed;
             analyzeBtn.IsEnabled = false;
 
-            await Task.Run(() => _player.Load(wavPath));
+            exportBtn.IsEnabled = !result.Notes.Any(n => n.TimingOnly);
+            await Task.Run(() => { _player.PitchSemitones = 0; _player.Load(wavPath); });
             seekSlider.Maximum = Math.Max(1, _player.Duration);
             playBtn.IsEnabled = true;
 
-            SetMode(def.Kind == ExerciseKind.Chord ? "chord" : "melody");
-            Status($"{def.Title}({bpm} BPM): {def.Desc}。最初の1小節はカウントです" +
-                   (_input.Running ? "" : "(「入力開始」も忘れずに)"));
+            SetMode(chord ? "chord" : "melody");
+            Status($"{result.File}({bpm} BPM): {desc}。最初の1小節はカウントです" +
+                   (_input.Running ? "" : "(「入力開始」を押すと採点されます)"));
             _player.Seek(0);
             _session?.ResetAll();
             _player.Play();
         }
         catch (Exception ex)
         {
-            Status($"ガイドの生成に失敗: {ex.Message}", error: true);
+            Status($"練習の準備に失敗: {ex.Message}", error: true);
         }
         finally
         {
             guideStartBtn.IsEnabled = true;
+            _starting = false;
         }
+    }
+
+    void SaveProgress()
+    {
+        _progress.AddTime(_practiced, DateOnly.FromDateTime(DateTime.Now));
+        if (_practiced >= 1) _practiced = 0;
+        try { _progress.Save(); }
+        catch (Exception ex) { Status($"学習の記録を保存できませんでした: {ex.Message}", error: true); }
+    }
+
+    /// <summary>レッスンの結果を記録し、リザルトに星と次の一手を出す。</summary>
+    void ShowLessonResult(GameSession s, Lesson l)
+    {
+        var (accuracy, coverage) = s.LessonScore(l.IsChordLesson);
+        int bpm = (int)Math.Round(_lessonBpm * _player.Rate);
+        bool complete = coverage >= 0.9;
+        int stars = complete ? _progress.Record(l, accuracy, bpm, DateOnly.FromDateTime(DateTime.Now)) : 0;
+        resultTitle.Text = l.Title;
+        resultStars.Text = Controls.LessonView.Stars(stars);
+        resultStars.Visibility = Visibility.Visible;
+        resultScore.Text = !complete ? "途中まで" : stars > 0 ? "合格!" : accuracy >= 0.5 ? "あと少し" : "ゆっくりから";
+        var tech = s.Tech.Count(t => t.Done);
+        resultDetail.Text =
+            $"精度 {accuracy * 100:F0}%({bpm} BPM)" + (complete ? stars == 0 ? " ・ 70% で合格" : "" : " ・ 最初から通すと記録されます") +
+            $"\nPERFECT {s.Perfects} / GOOD {s.Hits - s.Perfects} / MISS {s.Misses}" +
+            (tech > 0 ? $"\n奏法の成功 {s.Tech.Count(t => t.Ok)} / {tech}" : "");
+
+        var next = _progress.Next();
+        lessonNextBtn.Visibility = stars > 0 && next != null ? Visibility.Visible : Visibility.Collapsed;
+        lessonNextBtn.Content = $"次へ: {next?.Title}";
+        _againBpm = stars > 0 ? Math.Max(_lessonBpm, _progress.SuggestBpm(l)) : complete ? Math.Max(40, _lessonBpm - 10) : _lessonBpm;
+        lessonAgainBtn.Visibility = Visibility.Visible;
+        lessonAgainBtn.Content = _againBpm > _lessonBpm ? $"速くする({_againBpm} BPM)"
+                               : _againBpm < _lessonBpm ? $"ゆっくり({_againBpm} BPM)" : "もう一度";
+    }
+
+    int _againBpm;
+
+    void LessonNextBtn_Click(object sender, RoutedEventArgs e)
+    {
+        resultOverlay.Visibility = Visibility.Collapsed;
+        SetMode("lesson");   // 次のレッスンの解説を開く
+    }
+
+    async void LessonAgainBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_lesson is { } l) await StartLessonAsync(l, _againBpm);
     }
 
     // ---------------------------------------------------------------- 入力
@@ -324,8 +582,10 @@ public partial class MainWindow : Window
         _settings.OutputDeviceId = d.Id;
         if (_monitor.Running)
         {
+            bool demo = _monitor.Demo;
             _monitor.Stop();
-            ApplyAmp();   // 新しい出力デバイスでモニターを張り直す
+            if (demo) ToggleDemo(true);
+            else ApplyAmp();   // 新しい出力デバイスでモニターを張り直す
         }
         try
         {
@@ -354,9 +614,75 @@ public partial class MainWindow : Window
 
     void AmpBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (ampBox.SelectedItem is not ComboBoxItem { Tag: string tag }) return;
+        if (!_uiReady || ampBox.SelectedItem is not ComboBoxItem { Tag: string tag }) return;
         _settings.AmpPreset = tag;
         ApplyAmp();
+        if (_mode == "board") boardView.Show(_monitor.Board, _settings.BoardPreset);
+    }
+
+    void SelectAmp(string tag) =>
+        ampBox.SelectedItem = ampBox.Items.OfType<ComboBoxItem>().FirstOrDefault(it => (string)it.Tag == tag) ?? ampBox.Items[0];
+
+    // ---------------------------------------------------------------- エフェクター
+
+    void BoardEdited(Pedal? turnedOn)
+    {
+        if (_settings.BoardPreset != "")
+        {
+            // おすすめの音を触ったら、そこから先は自分の設定として扱う
+            _settings.BoardPreset = "";
+            boardView.Label("");
+        }
+        if (turnedOn != null && _settings.AmpPreset == "off") SelectAmp("clean");   // アンプを通さない歪みは耳に痛い
+        else ApplyAmp();
+    }
+
+    void ApplyBoardPreset(string id)
+    {
+        if (_settings.BoardPreset == "")
+        {
+            if (id == "") return;
+            (_settings.MyBoard, _settings.MyBoardAmp) = (_monitor.Board.Capture(), _settings.AmpPreset);
+        }
+        _settings.BoardPreset = id;
+        double input = _monitor.Board.InputDb;      // 入力の大きさは機材しだいなので、音色と一緒には変えない
+        string amp = _settings.MyBoardAmp;
+        if (id == "") _monitor.Board.Apply(_settings.MyBoard ?? new BoardState());
+        else
+        {
+            var p = PedalBoard.Presets.First(p => p.Id == id);
+            _monitor.Board.Apply(p);
+            amp = p.Amp.ToString().ToLowerInvariant();
+        }
+        _monitor.Board.SetInput(input);
+        if (_settings.AmpPreset == amp) ApplyAmp();
+        else SelectAmp(amp);
+        boardView.Show(_monitor.Board, id);
+    }
+
+    void ToggleDemo(bool on)
+    {
+        try
+        {
+            if (on)
+            {
+                _player.Pause();
+                _monitor.DemoVolume = (float)volSlider.Value;
+                _monitor.StartDemo(_settings.OutputDeviceId);
+                Status($"試聴中 → {_monitor.Info}。つまみを回すと、その場で音が変わります");
+            }
+            else if (_monitor.Demo)
+            {
+                _monitor.Stop();
+                Status("試聴を止めました");
+                if (_input.Running) ApplyAmp();
+            }
+        }
+        catch (Exception ex)
+        {
+            Status($"試聴の音を出せませんでした: {ex.Message}", error: true);
+        }
+        boardView.DemoOn = _monitor.Demo;
     }
 
     void ApplyAmp()
@@ -370,14 +696,15 @@ public partial class MainWindow : Window
             _ => AmpPreset.Off,
         };
         _monitor.Preset = preset;
-        if (preset == AmpPreset.Off)
+        if (_monitor.Demo) return;
+        if (preset == AmpPreset.Off && !_monitor.Board.AnyPedalOn)
         {
             _monitor.Stop();
             return;
         }
         if (!_input.Running)
         {
-            Status("アンプは「入力開始」後に音が出ます(プリセットは記憶されます)");
+            Status("アンプとエフェクターは「入力開始」後に音が出ます(設定は記憶されます)");
             return;
         }
         if (!_monitor.Running)
@@ -393,7 +720,7 @@ public partial class MainWindow : Window
             }
         }
         Status($"アンプ: {((ComboBoxItem)ampBox.SelectedItem).Content} → {_monitor.Info}" +
-               "(遅延が気になる場合は IXO12 のダイレクトモニタ+アンプオフで)");
+               "(遅延が気になる場合は IXO12 のダイレクトモニタ+アンプ・エフェクターオフで)");
     }
 
     /// <summary>
@@ -457,13 +784,18 @@ public partial class MainWindow : Window
     {
         if (_input.Running)
         {
-            _monitor.Stop();
+            if (!_monitor.Demo) _monitor.Stop();
             _input.Stop();
             inputBtn.Content = "入力開始";
             inputBtn.ClearValue(BackgroundProperty);
             Status("入力を停止しました");
             return;
         }
+        await StartInputAsync();
+    }
+
+    async Task StartInputAsync()
+    {
         inputBtn.IsEnabled = false;
         try
         {
@@ -491,7 +823,9 @@ public partial class MainWindow : Window
     void Mode_Checked(object sender, RoutedEventArgs e)
     {
         if (_modeGuard) return;
-        SetMode(ReferenceEquals(sender, modeChord) ? "chord"
+        SetMode(ReferenceEquals(sender, modeLesson) ? "lesson"
+              : ReferenceEquals(sender, modeBoard) ? "board"
+              : ReferenceEquals(sender, modeChord) ? "chord"
               : ReferenceEquals(sender, modeTuner) ? "tuner" : "melody");
     }
 
@@ -500,10 +834,23 @@ public partial class MainWindow : Window
         _modeGuard = true;
         _mode = mode;
         _settings.Mode = mode;
+        modeLesson.IsChecked = mode == "lesson";
         modeMelody.IsChecked = mode == "melody";
         modeChord.IsChecked = mode == "chord";
+        modeBoard.IsChecked = mode == "board";
         modeTuner.IsChecked = mode == "tuner";
-        gameArea.Visibility = mode == "tuner" ? Visibility.Collapsed : Visibility.Visible;
+        gameArea.Visibility = mode is "tuner" or "lesson" or "board" ? Visibility.Collapsed : Visibility.Visible;
+        guideBar.Visibility = mode is "lesson" or "board" ? Visibility.Collapsed : Visibility.Visible;
+        lessonView.Visibility = mode == "lesson" ? Visibility.Visible : Visibility.Collapsed;
+        boardView.Visibility = mode == "board" ? Visibility.Visible : Visibility.Collapsed;
+        if (mode == "board") boardView.Show(_monitor.Board, _settings.BoardPreset);
+        else if (_monitor.Demo) ToggleDemo(false);
+        if (mode == "lesson")
+        {
+            _player.Pause();
+            // 合格したら次のレッスン、まだなら今のレッスンを開いておく
+            lessonView.Show(_progress, _lesson is { } l && !_progress.Passed(l) ? l : null);
+        }
         tunerArea.Visibility = mode == "tuner" ? Visibility.Visible : Visibility.Collapsed;
         if (mode != "tuner") StopStringCheck(false);
         _session?.ResetAll();
@@ -519,6 +866,7 @@ public partial class MainWindow : Window
     readonly bool[] _checkDone = new bool[6];
     long _lastTickMs = Environment.TickCount64;
     long _lastOnsetSeen = -1;
+    long _lastStrumSeen = -1;
     readonly List<double> _f0Hist = [];
 
     static readonly string[] StringLabels =
@@ -616,7 +964,7 @@ public partial class MainWindow : Window
         {
             int mi = (int)Math.Round(dispMidiF);
             double cents = (dispMidiF - mi) * 100;
-            pitchText.Text = MusicNames.NoteName(mi);
+            pitchText.Text = _analysis?.KeyAt(_player.Position)?.SpellNote(mi) ?? MusicNames.NoteName(mi);
             centsText.Text = $"{(cents >= 0 ? "+" : "")}{cents:F0} cent";
             hzText.Text = $"{f0Disp:F1} Hz";
         }
@@ -643,12 +991,22 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (_mode == "lesson") return;
+
         double t = _player.Loaded ? _player.Position : 0;
+        if (_player.IsPlaying && _input.Running && _mode != "board") _practiced += dt / 1000;
 
         // A-B ループ
         if (_loopB is double lb && _player.IsPlaying && t >= lb)
         {
             SeekTo(_loopA ?? 0);
+            return;
+        }
+
+        // エフェクター画面では曲を流したまま弾ける(採点はしない)
+        if (_mode == "board")
+        {
+            boardView.Tick(_monitor.Running);
             return;
         }
 
@@ -666,7 +1024,14 @@ public partial class MainWindow : Window
                     // アタックの実時刻 → 補正済み曲時間に変換(変速中はレート換算)
                     newOnset = jt - (nowMs - om) / 1000.0 * _player.Rate;
                 }
-                _session.JudgeMelody(jt, fresh ? detMidiF : null, newOnset);
+                double? newStrum = null;
+                long sm = _input.LastStrumMs;
+                if (sm > _lastStrumSeen)
+                {
+                    _lastStrumSeen = sm;
+                    newStrum = jt - (nowMs - sm) / 1000.0 * _player.Rate;
+                }
+                _session.JudgeMelody(jt, fresh ? detMidiF : null, newOnset, newStrum, _input.LastOnsetPicked);
             }
             else
             {
@@ -697,6 +1062,7 @@ public partial class MainWindow : Window
                 else if (c.Start > t) { next = c; break; }
             }
         }
+        keyText.Text = _analysis?.KeyAt(t)?.Label ?? "";
         string key = $"{cur?.Label}|{next?.Label}";
         if (key != _lastChordKey)
         {
@@ -718,6 +1084,8 @@ public partial class MainWindow : Window
         fretboard.Analysis = _analysis;
         fretboard.CurrentTime = t;
         fretboard.ChordMode = _mode == "chord";
+        fretboard.Session = _session;
+        fretboard.ShowScale = scaleCheck.IsChecked == true;
         fretboard.DetectedMidi = dispMidiF;
         fretboard.InvalidateVisual();
     }
@@ -802,6 +1170,7 @@ public partial class MainWindow : Window
 
     void LatencySlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
+        if (!_uiReady) return;
         _latency = e.NewValue / 1000.0;
         _settings.LatencyMs = (int)e.NewValue;
         if (latencyText != null) latencyText.Text = $"{(int)e.NewValue}ms";
@@ -809,8 +1178,10 @@ public partial class MainWindow : Window
 
     void VolSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
+        if (!_uiReady) return;
         _player.Volume = (float)e.NewValue;
         _settings.Volume = e.NewValue;
+        _monitor.DemoVolume = (float)e.NewValue;
     }
 
     // ---------------------------------------------------------------- リザルト
@@ -819,27 +1190,52 @@ public partial class MainWindow : Window
     {
         if (_session is not { } s || s.ResultShown || s.Hits + s.Misses == 0) return;
         s.ResultShown = true;
-        string key = $"{_songName}|{_mode}|{_settings.Difficulty}";
-        int best = Math.Max(s.Score, _settings.Bests.GetValueOrDefault(key));
-        _settings.Bests[key] = best;
-        _settings.Save();
-        resultScore.Text = s.Score.ToString("N0");
-        resultDetail.Text =
-            $"精度 {s.Accuracy * 100:F0}%\n" +
-            $"PERFECT {s.Perfects} / GOOD {s.Hits - s.Perfects} / MISS {s.Misses}\n" +
-            $"最大コンボ {s.MaxCombo}\n" +
-            $"自己ベスト {best:N0}";
+        if (_lesson is { } lesson) ShowLessonResult(s, lesson);
+        else
+        {
+            string key = $"{_songName}|{_mode}|{_settings.Difficulty}";
+            int best = Math.Max(s.Score, _settings.Bests.GetValueOrDefault(key));
+            _settings.Bests[key] = best;
+            _settings.Save();
+            resultTitle.Text = "リザルト";
+            resultScore.Text = s.Score.ToString("N0");
+            resultDetail.Text =
+                $"精度 {s.Accuracy * 100:F0}%\n" +
+                $"PERFECT {s.Perfects} / GOOD {s.Hits - s.Perfects} / MISS {s.Misses}\n" +
+                $"最大コンボ {s.MaxCombo}\n" +
+                $"自己ベスト {best:N0}";
+            resultStars.Visibility = lessonNextBtn.Visibility = lessonAgainBtn.Visibility = Visibility.Collapsed;
+        }
+        SaveProgress();
+        _report = PracticeReport.Create(s, _mode == "chord");
+        resultTips.Text = string.Join("\n", _report.Tips.Select(x => "・" + x));
+        resultTips.Visibility = _report.Tips.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        weakLoopBtn.Visibility = _report.WeakSpan != null ? Visibility.Visible : Visibility.Collapsed;
         resultOverlay.Visibility = Visibility.Visible;
     }
 
-    void ResultClose_Click(object sender, RoutedEventArgs e) =>
+    void WeakLoopBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_report?.WeakSpan is not var (start, end) || !_player.Loaded) return;
+        (_loopA, _loopB) = (start, end);
+        UpdateLoopText();
+        SeekTo(start);
+        _player.Play();
+        Status($"苦手な所をループ中({Fmt(start)}〜{Fmt(end)})。速度を落とすと合わせやすくなります。✕ でループ解除");
+    }
+
+    void ResultClose_Click(object sender, RoutedEventArgs e)
+    {
         resultOverlay.Visibility = Visibility.Collapsed;
+        if (_lesson != null) SetMode("lesson");
+    }
 
     // ---------------------------------------------------------------- その他
 
     void OnKey(object sender, KeyEventArgs e)
     {
-        if (Keyboard.FocusedElement is TextBox) return;
+        if (Keyboard.FocusedElement is TextBox || _mode == "lesson") return;
+        if (_mode == "board" && Keyboard.FocusedElement is Controls.KnobControl or System.Windows.Controls.Primitives.ButtonBase or Slider) return;
         if (e.Key == Key.Space)
         {
             PlayBtn_Click(this, new RoutedEventArgs());
@@ -856,6 +1252,7 @@ public partial class MainWindow : Window
     void SaveSettings()
     {
         _settings.PxPerSec = zoomSlider.Value;
+        _settings.Board = _monitor.Board.Capture();
         _settings.Save();
     }
 

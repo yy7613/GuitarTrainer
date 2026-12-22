@@ -6,7 +6,20 @@ public static class ChordEstimator
     static readonly (string Quality, int[] Intervals)[] Qualities =
         [("maj", [0, 4, 7]), ("min", [0, 3, 7])];
 
-    /// <summary>25 状態(24コード+N)のテンプレート。行ごとに L2 正規化。</summary>
+    /// <summary>N(無和音)とみなす類似度。どのコードにもこれ以上似ていなければ N。</summary>
+    const double NoChordSim = 0.45;
+    const double BassWeight = 0.25;
+    const double DiatonicBonus = 0.08;   // 調が分かっているとき、その調の和音を少し優先(長短の取り違え防止)
+
+    /// <summary>その調の音階だけでできる三和音か。短調は V(メジャー)も認める。</summary>
+    static bool IsDiatonic(MusicKey key, int root, bool minor)
+    {
+        int d = MusicKey.Mod12(root - key.Tonic - (key.Minor ? 3 : 0));
+        return minor ? d is 2 or 4 or 9 : d is 0 or 5 or 7 || (key.Minor && d == 4);
+    }
+
+
+    /// <summary>24 コードのテンプレート。行ごとに L2 正規化。</summary>
     static double[][] Templates()
     {
         var rows = new List<double[]>();
@@ -20,7 +33,6 @@ public static class ChordEstimator
                 rows.Add(v);
             }
         }
-        rows.Add(Enumerable.Repeat(0.4, 12).ToArray());  // N: のっぺりしたクロマに反応
         foreach (var r in rows)
         {
             double n = Math.Sqrt(r.Sum(x => x * x));
@@ -76,7 +88,8 @@ public static class ChordEstimator
     }
 
     public static List<ChordSegment> Estimate(
-        FrameFeatures feats, double[] beatTimes, double duration, Func<double, double> rmsDbAt)
+        FrameFeatures feats, double[] beatTimes, double duration, Func<double, double> rmsDbAt,
+        IReadOnlyList<KeySegment>? keys = null)
     {
         int T = feats.Chroma.Length;
         double frameDur = feats.FrameDur;
@@ -93,6 +106,7 @@ public static class ChordEstimator
         }
 
         var segChroma = new List<double[]>();
+        var segBass = new List<double[]>();
         var segSpan = new List<(double A, double B)>();
         for (int i = 0; i + 1 < bounds.Count; i++)
         {
@@ -109,15 +123,32 @@ public static class ChordEstimator
                 med[pc] = tmp.Length % 2 == 1 ? tmp[tmp.Length / 2]
                                               : 0.5 * (tmp[tmp.Length / 2 - 1] + tmp[tmp.Length / 2]);
             }
+            // 音の厚い曲では 12 音すべてに底上げが乗り、どのコードにも似なくなる。
+            // 平均ぶんを引いて「目立っている音」だけで比べる。
+            double mean = med.Average();
+            for (int pc = 0; pc < 12; pc++) med[pc] = Math.Max(0, med[pc] - 0.9 * mean);
             double norm = Math.Sqrt(med.Sum(x => x * x)) + 1e-9;
             for (int pc = 0; pc < 12; pc++) med[pc] /= norm;
             segChroma.Add(med);
+            var low = new double[12];
+            for (int t = fa; t < fb; t++)
+                for (int pc = 0; pc < 12; pc++) low[pc] += feats.Bass[t][pc];
+            double lowMax = low.Max() + 1e-9;
+            for (int pc = 0; pc < 12; pc++) low[pc] /= lowMax;
+            segBass.Add(low);
             segSpan.Add((a, b));
         }
         if (segChroma.Count == 0) return [];
 
+        MusicKey? KeyAt(double time)
+        {
+            if (keys == null || keys.Count == 0) return null;
+            foreach (var k in keys) if (time < k.End) return k.Key;
+            return keys[^1].Key;
+        }
+
         var templates = Templates();
-        int S = templates.Length;
+        int S = templates.Length + 1;   // 最後が N
         var emission = new double[segChroma.Count][];
         for (int t = 0; t < segChroma.Count; t++)
         {
@@ -125,8 +156,10 @@ public static class ChordEstimator
             bool quiet = rmsDbAt((segSpan[t].A + segSpan[t].B) / 2) < -45;
             for (int s = 0; s < S; s++)
             {
-                double sim = 0;
-                for (int pc = 0; pc < 12; pc++) sim += segChroma[t][pc] * templates[s][pc];
+                double sim = s == 24 ? NoChordSim : 0;
+                for (int pc = 0; s < 24 && pc < 12; pc++) sim += segChroma[t][pc] * templates[s][pc];
+                if (s < 24) sim += BassWeight * (segBass[t][s / 2] - 0.5);   // ベースがルートを弾いているか
+                if (s < 24 && KeyAt(segSpan[t].A) is { } key && IsDiatonic(key, s / 2, s % 2 == 1)) sim += DiatonicBonus;
                 if (quiet) sim = s == 24 ? 1.0 : sim * 0.3;
                 // 鋭さ(^6)と stay=0.8 の組み合わせ。
                 emission[t][s] = 6 * Math.Log(Math.Max(sim, 1e-4));

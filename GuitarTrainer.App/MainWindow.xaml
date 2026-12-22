@@ -3,9 +3,11 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ctl="clr-namespace:GuitarTrainer.App.Controls"
         Title="Guitar Trainer" Height="840" Width="1320" MinHeight="600" MinWidth="980"
-        Background="{StaticResource BgBrush}" WindowStartupLocation="CenterScreen">
+        Background="{StaticResource BgBrush}" WindowStartupLocation="CenterScreen"
+        AllowDrop="True" DragOver="Window_DragOver" Drop="Window_Drop">
   <Grid>
     <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="*"/>
@@ -23,8 +25,19 @@
                   SelectionChanged="SongBox_SelectionChanged"/>
         <Button x:Name="reloadBtn" Content="↻" Margin="4,0,0,0" ToolTip="songs/ フォルダを再スキャン"
                 Click="ReloadBtn_Click"/>
+        <Button x:Name="openBtn" Content="開く…" Margin="4,0,0,0"
+                ToolTip="音源ファイルを取り込んで TAB に起こす(ウィンドウへのドラッグ&amp;ドロップでも可)"
+                Click="OpenBtn_Click"/>
+        <ComboBox x:Name="targetBox" Width="128" Margin="4,0,0,0" VerticalAlignment="Center"
+                  SelectionChanged="TargetBox_SelectionChanged"
+                  ToolTip="何を TAB に起こすか。変更したら「解析」で反映&#10;歌・メロディー: バンド演奏や歌ものから主旋律を拾う&#10;ギター単音: ギターだけの録音向け。低音弦のリフも拾う">
+          <ComboBoxItem Content="歌・メロディー" Tag="Melody" IsSelected="True"/>
+          <ComboBoxItem Content="ギター単音" Tag="Guitar"/>
+        </ComboBox>
         <Button x:Name="analyzeBtn" Content="解析" Margin="4,0,0,0" IsEnabled="False"
                 Click="AnalyzeBtn_Click"/>
+        <Button x:Name="exportBtn" Content="TAB保存" Margin="4,0,0,0" IsEnabled="False"
+                ToolTip="いまの TAB(移調・難易度を反映)をテキストで保存" Click="ExportBtn_Click"/>
         <Button x:Name="demoBtn" Content="デモ曲生成" Margin="4,0,0,0"
                 ToolTip="C→G→Am→F のデモ曲を songs/ に合成" Click="DemoBtn_Click"/>
         <ProgressBar x:Name="analyzeProgress" Width="110" Height="12" Maximum="1"
@@ -37,35 +50,61 @@
         <ProgressBar x:Name="levelBar" Width="70" Height="8" Maximum="1"
                      VerticalAlignment="Center" Foreground="{StaticResource OkBrush}"
                      Background="{StaticResource Panel2Brush}" BorderBrush="{StaticResource LineBrush}"/>
-        <TextBlock Text="アンプ" Style="{StaticResource DimLabel}" Margin="14,0,4,0"/>
-        <ComboBox x:Name="ampBox" Width="92" VerticalAlignment="Center"
-                  SelectionChanged="AmpBox_SelectionChanged"
-                  ToolTip="ギター入力をエフェクターに通して出力デバイスへモニター(遅延あり。ゼロ遅延は IXO12 のダイレクトモニタ)">
-          <ComboBoxItem Content="オフ" Tag="off" IsSelected="True"/>
-          <ComboBoxItem Content="クリーン" Tag="clean"/>
-          <ComboBoxItem Content="クランチ" Tag="crunch"/>
-          <ComboBoxItem Content="メタル" Tag="metal"/>
-          <ComboBoxItem Content="リード" Tag="lead"/>
-        </ComboBox>
-        <TextBlock Text="難易度" Style="{StaticResource DimLabel}" Margin="14,0,4,0"/>
-        <ComboBox x:Name="diffBox" Width="84" VerticalAlignment="Center"
-                  SelectionChanged="DiffBox_SelectionChanged"
-                  ToolTip="優しい=拍中心の簡単譜面・自然な運指・判定ゆるめ / 難しい=原譜・判定シビア・スコア1.5倍">
-          <ComboBoxItem Content="優しい" Tag="easy"/>
-          <ComboBoxItem Content="普通" Tag="normal" IsSelected="True"/>
-          <ComboBoxItem Content="難しい" Tag="hard"/>
-        </ComboBox>
-        <ToggleButton x:Name="modeMelody" Style="{StaticResource TabButton}" Content="メロディー練習"
+        <StackPanel Orientation="Horizontal">
+          <TextBlock Text="アンプ" Style="{StaticResource DimLabel}" Margin="14,0,4,0"/>
+          <ComboBox x:Name="ampBox" Width="92" VerticalAlignment="Center"
+                    SelectionChanged="AmpBox_SelectionChanged"
+                    ToolTip="ギター入力をエフェクターに通して出力デバイスへモニター(遅延あり。ゼロ遅延は IXO12 のダイレクトモニタ)">
+            <ComboBoxItem Content="オフ" Tag="off" IsSelected="True"/>
+            <ComboBoxItem Content="クリーン" Tag="clean"/>
+            <ComboBoxItem Content="クランチ" Tag="crunch"/>
+            <ComboBoxItem Content="メタル" Tag="metal"/>
+            <ComboBoxItem Content="リード" Tag="lead"/>
+          </ComboBox>
+        </StackPanel>
+        <StackPanel Orientation="Horizontal">
+          <TextBlock Text="難易度" Style="{StaticResource DimLabel}" Margin="14,0,4,0"/>
+          <ComboBox x:Name="diffBox" Width="84" VerticalAlignment="Center"
+                    SelectionChanged="DiffBox_SelectionChanged"
+                    ToolTip="優しい=拍中心の簡単譜面・自然な運指・判定ゆるめ / 難しい=原譜・判定シビア・スコア1.5倍">
+            <ComboBoxItem Content="優しい" Tag="easy"/>
+            <ComboBoxItem Content="普通" Tag="normal" IsSelected="True"/>
+            <ComboBoxItem Content="難しい" Tag="hard"/>
+          </ComboBox>
+        </StackPanel>
+        <ToggleButton x:Name="modeLesson" Style="{StaticResource TabButton}" Content="📘 レッスン"
                       Margin="14,0,4,0" Checked="Mode_Checked"/>
+        <ToggleButton x:Name="modeMelody" Style="{StaticResource TabButton}" Content="メロディー練習"
+                      Margin="0,0,4,0" Checked="Mode_Checked"/>
         <ToggleButton x:Name="modeChord" Style="{StaticResource TabButton}" Content="コード練習"
+                      Margin="0,0,4,0" Checked="Mode_Checked"/>
+        <ToggleButton x:Name="modeBoard" Style="{StaticResource TabButton}" Content="🎛 エフェクター"
                       Margin="0,0,4,0" Checked="Mode_Checked"/>
         <ToggleButton x:Name="modeTuner" Style="{StaticResource TabButton}" Content="チューナー"
                       Checked="Mode_Checked"/>
-        <TextBlock Text="ガイド" Style="{StaticResource DimLabel}" Margin="16,0,4,0"
-                   ToolTip="初心者向け練習メニュー(曲がなくても練習できます)"/>
-        <ComboBox x:Name="guideBox" MinWidth="188" VerticalAlignment="Center"/>
-        <TextBlock Text="BPM" Style="{StaticResource DimLabel}" Margin="6,0,4,0"/>
-        <ComboBox x:Name="guideBpmBox" Width="60" VerticalAlignment="Center">
+      </WrapPanel>
+    </Border>
+
+    <!-- 練習メニュー -->
+    <Border x:Name="guideBar" Grid.Row="1" Background="{StaticResource PanelBrush}"
+            BorderBrush="{StaticResource LineBrush}" BorderThickness="0,0,0,1" Padding="10,5">
+      <WrapPanel VerticalAlignment="Center">
+        <TextBlock Text="練習メニュー" Style="{StaticResource DimLabel}" Margin="0,0,6,0"
+                   ToolTip="曲がなくても練習できます。スケールと進行は 12 キーすべてで作れます"/>
+        <ComboBox x:Name="guideBox" MinWidth="230" VerticalAlignment="Center"
+                  SelectionChanged="GuideBox_SelectionChanged"/>
+        <StackPanel x:Name="guideKeyPanel" Orientation="Horizontal">
+          <TextBlock Text="キー" Style="{StaticResource DimLabel}" Margin="10,0,4,0"/>
+          <ComboBox x:Name="guideKeyBox" Width="64" VerticalAlignment="Center"/>
+        </StackPanel>
+        <StackPanel x:Name="guideFormPanel" Orientation="Horizontal">
+          <TextBlock Text="場所" Style="{StaticResource DimLabel}" Margin="10,0,4,0"/>
+          <ComboBox x:Name="guideFormBox" Width="150" VerticalAlignment="Center"/>
+          <TextBlock Text="弾き方" Style="{StaticResource DimLabel}" Margin="10,0,4,0"/>
+          <ComboBox x:Name="guidePatternBox" Width="130" VerticalAlignment="Center"/>
+        </StackPanel>
+        <TextBlock Text="BPM" Style="{StaticResource DimLabel}" Margin="10,0,4,0"/>
+        <ComboBox x:Name="guideBpmBox" Width="64" VerticalAlignment="Center">
           <ComboBoxItem Content="50"/>
           <ComboBoxItem Content="60"/>
           <ComboBoxItem Content="70" IsSelected="True"/>
@@ -73,14 +112,17 @@
           <ComboBoxItem Content="90"/>
           <ComboBoxItem Content="100"/>
           <ComboBoxItem Content="120"/>
+          <ComboBoxItem Content="140"/>
+          <ComboBoxItem Content="160"/>
         </ComboBox>
-        <Button x:Name="guideStartBtn" Content="開始" Margin="4,0,0,0"
+        <Button x:Name="guideStartBtn" Content="練習開始" Margin="8,0,0,0"
                 Click="GuideStartBtn_Click"/>
+        <TextBlock x:Name="guideDesc" Style="{StaticResource DimLabel}" Margin="12,0,0,0"/>
       </WrapPanel>
     </Border>
 
     <!-- ステータス -->
-    <Border Grid.Row="1" Background="#161922" BorderBrush="{StaticResource LineBrush}"
+    <Border Grid.Row="2" Background="#161922" BorderBrush="{StaticResource LineBrush}"
             BorderThickness="0,0,0,1">
       <TextBlock x:Name="statusText" Padding="12,3" FontSize="12"
                  Foreground="{StaticResource DimBrush}"
@@ -88,7 +130,7 @@
     </Border>
 
     <!-- メイン -->
-    <Grid Grid.Row="2" Margin="10">
+    <Grid Grid.Row="3" Margin="10">
       <Grid x:Name="gameArea">
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="190"/>
@@ -98,7 +140,11 @@
         <StackPanel Grid.Column="0" Margin="0,0,10,0">
           <Border Style="{StaticResource Card}" Margin="0,0,0,8">
             <StackPanel>
-              <TextBlock Text="現在のコード" Style="{StaticResource DimLabel}"/>
+              <DockPanel>
+                <TextBlock x:Name="keyText" DockPanel.Dock="Right" FontSize="11" FontWeight="SemiBold"
+                           Foreground="{StaticResource WarnBrush}" VerticalAlignment="Center"/>
+                <TextBlock Text="現在のコード" Style="{StaticResource DimLabel}"/>
+              </DockPanel>
               <TextBlock x:Name="chordNowLabel" Text="—" FontSize="30" FontWeight="Bold"
                          HorizontalAlignment="Center"/>
               <ctl:ChordDiagramControl x:Name="chordNowDiag" Width="150" Height="120"
@@ -171,26 +217,38 @@
         <ctl:TunerControl x:Name="tuner" Grid.Row="1"/>
       </Grid>
 
+      <ctl:BoardView x:Name="boardView" Visibility="Collapsed"/>
+      <ctl:LessonView x:Name="lessonView" Visibility="Collapsed"/>
+
       <!-- リザルト -->
       <Grid x:Name="resultOverlay" Visibility="Collapsed" Background="#B3000000">
         <Border Style="{StaticResource Card}" HorizontalAlignment="Center"
                 VerticalAlignment="Center" Padding="40,26" MinWidth="330">
           <StackPanel>
-            <TextBlock Text="リザルト" Foreground="{StaticResource DimBrush}"
+            <TextBlock x:Name="resultTitle" Text="リザルト" Foreground="{StaticResource DimBrush}"
                        HorizontalAlignment="Center" FontSize="15"/>
+            <TextBlock x:Name="resultStars" FontSize="38" Foreground="{StaticResource WarnBrush}"
+                       HorizontalAlignment="Center" Visibility="Collapsed"/>
             <TextBlock x:Name="resultScore" Text="0" FontSize="54" FontWeight="Bold"
                        Foreground="{StaticResource AccentBrush}" HorizontalAlignment="Center"/>
             <TextBlock x:Name="resultDetail" HorizontalAlignment="Center" TextAlignment="Center"
                        Margin="0,8,0,16" FontSize="14" LineHeight="24"/>
-            <Button Content="閉じる" HorizontalAlignment="Center" Padding="24,5"
-                    Click="ResultClose_Click"/>
+            <TextBlock x:Name="resultTips" TextWrapping="Wrap" MaxWidth="420" Margin="0,0,0,16"
+                       LineHeight="22" Foreground="{StaticResource WarnBrush}"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+              <Button x:Name="lessonNextBtn" Padding="16,5" Margin="0,0,8,0" Click="LessonNextBtn_Click"/>
+              <Button x:Name="lessonAgainBtn" Padding="16,5" Margin="0,0,8,0" Click="LessonAgainBtn_Click"/>
+              <Button x:Name="weakLoopBtn" Content="苦手な所をループ" Padding="16,5" Margin="0,0,8,0"
+                      ToolTip="ミスが集中した 2 小節を A-B ループで繰り返します" Click="WeakLoopBtn_Click"/>
+              <Button Content="閉じる" Padding="24,5" Click="ResultClose_Click"/>
+            </StackPanel>
           </StackPanel>
         </Border>
       </Grid>
     </Grid>
 
     <!-- トランスポート -->
-    <Border Grid.Row="3" Background="{StaticResource PanelBrush}"
+    <Border Grid.Row="4" Background="{StaticResource PanelBrush}"
             BorderBrush="{StaticResource LineBrush}" BorderThickness="0,1,0,0" Padding="10,7">
       <DockPanel>
         <Button x:Name="playBtn" Content="▶ 再生" MinWidth="86" IsEnabled="False"
@@ -206,8 +264,15 @@
             <ComboBoxItem Content="85%" Tag="0.85"/>
             <ComboBoxItem Content="100%" Tag="1.0" IsSelected="True"/>
           </ComboBox>
+          <TextBlock Text="移調" Style="{StaticResource DimLabel}" Margin="12,0,4,0"/>
+          <ComboBox x:Name="pitchBox" Width="72" VerticalAlignment="Center"
+                    SelectionChanged="PitchBox_SelectionChanged"
+                    ToolTip="曲の音と TAB を一緒に半音単位で上げ下げ。運指は同じ形のまま横にずれます"/>
+          <CheckBox x:Name="scaleCheck" Content="スケール" Margin="12,0,0,0" VerticalAlignment="Center"
+                    Foreground="{StaticResource DimBrush}" FontSize="11" IsChecked="True"
+                    ToolTip="指板に、いまの調で使える音を薄く表示(橙の輪=主音)" Click="ScaleCheck_Click"/>
           <TextBlock Text="ズーム" Style="{StaticResource DimLabel}" Margin="12,0,4,0"/>
-          <Slider x:Name="zoomSlider" Width="90" Minimum="80" Maximum="320" Value="160"
+          <Slider x:Name="zoomSlider" Width="70" Minimum="80" Maximum="320" Value="160"
                   VerticalAlignment="Center"/>
           <Button x:Name="loopABtn" Content="A" Margin="12,0,2,0" Padding="8,4"
                   ToolTip="ループ開始点を現在位置に設定" Click="LoopABtn_Click"/>
@@ -219,16 +284,16 @@
                      Foreground="{StaticResource WarnBrush}" Margin="6,0,0,0" MinWidth="76"/>
           <TextBlock Text="判定補正" Style="{StaticResource DimLabel}" Margin="10,0,4,0"
                      ToolTip="入力遅延ぶん判定を過去にずらす(ms)"/>
-          <Slider x:Name="latencySlider" Width="90" Minimum="0" Maximum="300"
+          <Slider x:Name="latencySlider" Width="70" Minimum="0" Maximum="300"
                   TickFrequency="10" IsSnapToTickEnabled="True" VerticalAlignment="Center"
                   ValueChanged="LatencySlider_ValueChanged"/>
           <TextBlock x:Name="latencyText" Style="{StaticResource DimLabel}" MinWidth="40"
                      Margin="4,0,0,0"/>
           <TextBlock Text="出力" Style="{StaticResource DimLabel}" Margin="10,0,4,0"/>
-          <ComboBox x:Name="outBox" MinWidth="130" MaxWidth="220" VerticalAlignment="Center"
+          <ComboBox x:Name="outBox" MinWidth="110" MaxWidth="150" VerticalAlignment="Center"
                     SelectionChanged="OutBox_SelectionChanged"/>
           <TextBlock Text="音量" Style="{StaticResource DimLabel}" Margin="10,0,4,0"/>
-          <Slider x:Name="volSlider" Width="80" Minimum="0" Maximum="1" Value="0.9"
+          <Slider x:Name="volSlider" Width="60" Minimum="0" Maximum="1" Value="0.9"
                   VerticalAlignment="Center" ValueChanged="VolSlider_ValueChanged"/>
         </StackPanel>
         <Slider x:Name="seekSlider" Margin="4,0" VerticalAlignment="Center" Maximum="1"

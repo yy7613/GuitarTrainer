@@ -34,8 +34,12 @@ public sealed class InputEngine : IDisposable
     /// <summary>最後に検出したアタック(ピッキング/音程変化)の時刻。判定のタイミング基準。</summary>
     public long LastOnsetMs { get; private set; } = -1;
 
-    double _lastRms;
-    double _lastF0;
+    /// <summary>最後のアタックがピッキングを伴っていたか(ハンマリング等の振り返り用)。</summary>
+    public bool LastOnsetPicked { get; private set; }
+    /// <summary>最後のストローク/ブラッシングの時刻。</summary>
+    public long LastStrumMs { get; private set; } = -1;
+
+    OnsetDetector _onset = new();
 
     /// <summary>入力のモノラルブロック(アンプシミュのモニター用)。キャプチャスレッドから発火。</summary>
     public event Action<float[], int>? BlockAvailable;
@@ -224,15 +228,13 @@ public sealed class InputEngine : IDisposable
             long now = Environment.TickCount64;
             Latest = new Detection(f0, clarity, rms, now);
 
-            // オンセット検出: 音量の急な立ち上がり / 無音からの発音 / 音程の変化
-            bool volJump = rms > 0.006 && rms > _lastRms * 1.9;
-            bool fromSilence = f0 > 0 && _lastF0 <= 0 && rms > 0.006;
-            bool pitchChange = f0 > 0 && _lastF0 > 0 &&
-                Math.Abs(12 * Math.Log2(f0 / _lastF0)) > 0.8;
-            if ((volJump || fromSilence || pitchChange) && now - LastOnsetMs > 60)
+            var hit = _onset.Process(_frame, f0, rms, now);
+            if (hit.Note)
+            {
+                LastOnsetPicked = hit.Picked;
                 LastOnsetMs = now;
-            _lastRms = rms;
-            _lastF0 = f0;
+            }
+            if (hit.Strum) LastStrumMs = now;
         }
     }
 

@@ -35,7 +35,7 @@ public sealed class ChordDiagramControl : FrameworkElement
         double ppd = VisualTreeHelper.GetDpi(this).PixelsPerDip;
 
         var frets = Chord.Frets;
-        var fingers = ChordShapes.FingersFor(Chord.Root, Chord.Quality);
+        var fingers = Chord.Fingers;
         var played = frets.Where(f => f > 0).ToArray();
         int baseFret = played.Length > 0 && played.Max() > 4 ? played.Min() : 1;
 

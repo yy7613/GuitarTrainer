@@ -3,8 +3,8 @@ using NAudio.Wave;
 namespace GuitarTrainer.Core.Audio;
 
 /// <summary>
-/// WSOLA 方式のタイムストレッチ(ピッチ保持のまま 0.25〜1.0 倍速)。
-/// UI では 0.5〜1.0 倍速を使用する。rate=1.0 のときは素通し。
+/// WSOLA 方式のタイムストレッチ(ピッチ保持のまま 0.25〜2.0 倍速)。
+/// UI の速度は 0.5〜1.0 倍。1.0 倍超は移調で音を下げるとき(PitchShiftProvider)に使う。rate=1.0 のときは素通し。
 /// 出力フレーム位置 → ソース時刻の対応を PositionMap で通知する(UI 同期用)。
 /// </summary>
 public sealed class WsolaSampleProvider : ISampleProvider
@@ -43,7 +43,7 @@ public sealed class WsolaSampleProvider : ISampleProvider
     public double Rate
     {
         get { lock (_sync) return _rate; }
-        set { lock (_sync) _rate = Math.Clamp(value, 0.25, 1.0); }
+        set { lock (_sync) _rate = Math.Clamp(value, 0.25, 2.0); }
     }
 
     public double SourcePositionSeconds

@@ -1,3 +1,4 @@
+using GuitarTrainer.Core.Analysis;
 using GuitarTrainer.Core.Dsp;
 
 namespace GuitarTrainer.Core.Audio;
@@ -35,13 +36,12 @@ public static class LiveChroma
         return chroma;
     }
 
-    /// <summary>コードテンプレート(root/3rd/5th、L2正規化)。</summary>
+    /// <summary>コードテンプレート(構成音、L2正規化)。</summary>
     public static double[] Template(int rootPc, string quality)
     {
         var v = new double[12];
-        v[rootPc] = 1;
-        v[(rootPc + (quality == "min" ? 3 : 4)) % 12] = 0.9;
-        v[(rootPc + 7) % 12] = 0.9;
+        foreach (int i in ChordShapes.Tones(quality))
+            v[(rootPc + i) % 12] = i == 0 ? 1 : i > 7 ? 0.6 : 0.9;
         double n = Math.Sqrt(v.Sum(x => x * x));
         for (int i = 0; i < 12; i++) v[i] /= n;
         return v;

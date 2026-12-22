@@ -14,7 +14,7 @@ flowchart TD
     A3 -- 失敗 --> A4["WinMM WaveInEvent 30ms<br/>(互換性最強の最終手段)"]
     A4 -- 失敗 --> E["HRESULT を日本語で説明して throw<br/>(0x88890008 / 0x8889000A / 0x80070005 / 0x88890004)"]
     A1 & A2 & A3 & A4 -- 成功 --> R["リングバッファ(32768 mono)<br/>1024サンプルごとに MPM 検出+オンセット検出"]
-    R --> B["BlockAvailable イベント → MonitorEngine(アンプ)"]
+    R --> B["BlockAvailable イベント → MonitorEngine(エフェクターとアンプ)"]
 ```
 
 - 検出結果は `Detection(F0, Clarity, Rms, AtMs)` を参照差し替え(ロックフリー読み)
@@ -24,8 +24,14 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    R[AudioFileReader] --> W["WSOLA タイムストレッチ<br/>窓60ms・±10ms探索・rate 0.25〜1.0<br/>rate=1.0 は素通し"] --> O["IWavePlayer<br/>選択時: WasapiOut(shared,150ms)<br/>既定: WaveOutEvent"]
+    R[AudioFileReader] --> W["WSOLA タイムストレッチ<br/>窓60ms・±10ms探索・rate 0.25〜1.0<br/>rate=1.0 は素通し"] --> P["PitchShiftProvider<br/>移調 ±12 半音(sinc 再標本化)"] --> O["IWavePlayer<br/>選択時: WasapiOut(shared,150ms)<br/>既定: WaveOutEvent"]
 ```
+
+### 移調(PitchShiftProvider)
+
+音の高さを p 倍にする再標本化は長さを 1/p にするので、前段の WSOLA を `速度 ÷ p` で動かして相殺する
+(音を下げるときは WSOLA が 1.0 倍を超える)。位置対応表もこの段の出力フレームに換算して流すため、画面同期は共通。
+高くするときは折り返しを防ぐため sinc のカットオフを 1/p に下げる。移調の変更は出力ごと作り直し、位置を保って続行する。
 
 ### 画面同期(再生位置)
 
@@ -50,8 +56,9 @@ Player が `GetPosition()`(実際に鳴った位置)から逆引き補間する�
 
 ## アンプシミュレーター(MonitorEngine + AmpSim)
 
-入力ブロックを自前DSPに通して出力デバイスへモニターする。遅延はバッファぶん(実測50〜120ms)。
-ゼロレイテンシが必要なら IXO12 のダイレクトモニタ+アンプオフ。
+入力ブロックを `PedalBoard`([10](10-effects.md))に通して出力デバイスへモニターする。遅延はバッファぶん(実測50〜120ms)。
+ゼロレイテンシが必要なら IXO12 のダイレクトモニタ+アンプ・エフェクターオフ。
+アンプもボードの 1 台で、以下は `AmpSim` 単体の構成。
 
 ```mermaid
 flowchart LR

@@ -9,3 +9,4 @@ songs/*
 .idea/
 *.user
 *.suo
+progress.json*

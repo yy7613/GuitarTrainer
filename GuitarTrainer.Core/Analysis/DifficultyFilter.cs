@@ -12,7 +12,7 @@ public static class DifficultyFilter
 {
     public static AnalysisResult Apply(AnalysisResult a, Difficulty d)
     {
-        if (d != Difficulty.Easy) return a;
+        if (d != Difficulty.Easy || a.IsExercise) return a;
 
         double beat = a.Tempo > 40 ? 60.0 / a.Tempo : 0.5;
         var pulse = BuildPulse(a, beat);
@@ -26,13 +26,11 @@ public static class DifficultyFilter
         // コード: 2拍ごとに、その区間を最も長く占める原譜コードを代表にする。
         var chords = SimplifyChords(a.Chords, pulse, beat, a.Duration);
 
-        return new AnalysisResult
-        {
-            File = a.File, Duration = a.Duration, Tempo = a.Tempo,
-            Beats = (double[])a.Beats.Clone(), Bars = (double[])a.Bars.Clone(),
-            Tuning = (string[])a.Tuning.Clone(),
-            Chords = chords, Notes = notes,
-        };
+        var r = a.CloneShallow();
+        r.Chords = chords;
+        r.Notes = notes;
+        r.Respell();
+        return r;
     }
 
     static double[] BuildPulse(AnalysisResult a, double beat)

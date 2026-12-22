@@ -10,18 +10,22 @@ namespace GuitarTrainer.Core.Analysis;
 ///   2. オンセットからビートトラッキング(テンポ・拍・小節線)
 ///   3. ビート同期クロマ + 24 テンプレート + Viterbi → コード進行
 ///   4. 倍音サリエンス + Viterbi 追跡 → ノート化 → 弦・フレット割当(DP)
+///   5. コードとノートから調(転調位置を含む)を推定
 /// </summary>
 public static class SongAnalyzer
 {
     public const int Sr = 22050;
     public const int Hop = 512;
 
-    public static AnalysisResult Analyze(string path, Action<double, string>? progress = null)
+    public static AnalysisResult Analyze(string path, Action<double, string>? progress = null,
+                                         TranscribeTarget target = TranscribeTarget.Melody)
     {
         progress?.Invoke(0.03, "読み込み中…");
         var y = AudioDecoder.DecodeMono(path, Sr);
         double duration = (double)y.Length / Sr;
         AnalysisConstraints.ValidateDuration(duration);
+
+        double tuning = PitchSalience.EstimateTuning(y, Sr);
 
         progress?.Invoke(0.10, "STFT 計算中…");
         var stft = Stft.Compute(y, Sr, 2048, Hop, 2048);
@@ -50,14 +54,22 @@ public static class SongAnalyzer
         double RmsDbAt(double time) =>
             rmsDb[Math.Clamp((int)(time * Sr / Hop), 0, rmsFrames - 1)];
 
-        progress?.Invoke(0.40, "クロマ/倍音サリエンス計算中…");
-        var feats = HarmonicFeatures.Compute(yHarm, Sr, Hop);
+        progress?.Invoke(0.40, "クロマ計算中…");
+        var feats = HarmonicFeatures.Compute(yHarm, Sr, Hop, tuning);
 
         progress?.Invoke(0.55, "コード進行を推定中…");
         var chords = ChordEstimator.Estimate(feats, beats, duration, RmsDbAt);
 
         progress?.Invoke(0.70, "メロディー軌跡を追跡中…");
-        var notes = MelodyExtractor.Extract(feats);
+        var (low, high) = MelodyExtractor.Range(target);
+        var salience = PitchSalience.Compute(y, Sr, Hop, low, high, tuning, target);
+        var notes = MelodyExtractor.Extract(salience, target);
+
+        // 調が分かると長調/短調の和音の取り違えを減らせるので、コードだけもう一度見直す
+        progress?.Invoke(0.88, "調を推定中…");
+        var keys = KeyEstimator.Estimate(chords, notes, duration);
+        chords = ChordEstimator.Estimate(feats, beats, duration, RmsDbAt, keys);
+        keys = KeyEstimator.Estimate(chords, notes, duration);
 
         progress?.Invoke(0.92, "運指を割当中…");
         FretboardMapper.Assign(notes);
@@ -73,14 +85,20 @@ public static class SongAnalyzer
             Tuning = MusicNames.OpenStrings.Select(MusicNames.NoteName).ToArray(),
             Chords = chords,
             Notes = notes,
+            Version = AnalysisResult.CurrentVersion,
+            Keys = keys,
+            TuningCents = Math.Round(tuning, 1),
+            Target = target,
         };
+        result.Respell();
         progress?.Invoke(1.0, "完了");
         return result;
     }
 
     /// <summary>解析してキャッシュ(cache/<name>.json)に保存。キャッシュ有効ならそれを返す。</summary>
     public static AnalysisResult AnalyzeCached(
-        string fileName, Action<double, string>? progress = null, bool force = false)
+        string fileName, Action<double, string>? progress = null, bool force = false,
+        TranscribeTarget target = TranscribeTarget.Melody)
     {
         var cachePath = ProjectPaths.CachePathFor(fileName);
         if (!force && ProjectPaths.IsAnalyzed(fileName))
@@ -88,7 +106,7 @@ public static class SongAnalyzer
             progress?.Invoke(1.0, "キャッシュ済み");
             return AnalysisResult.FromJson(File.ReadAllText(cachePath));
         }
-        var result = Analyze(Path.Combine(ProjectPaths.Songs, fileName), progress);
+        var result = Analyze(Path.Combine(ProjectPaths.Songs, fileName), progress, target);
         File.WriteAllText(cachePath, result.ToJson());
         return result;
     }

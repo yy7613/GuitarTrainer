@@ -12,6 +12,8 @@
 | [06-game-judgment.md](06-game-judgment.md) | 判定仕様(リズムゲーム式)・難易度・スコア |
 | [07-ui.md](07-ui.md) | 画面構成・モード・練習ガイド・設定永続化 |
 | [08-testing.md](08-testing.md) | 自己検証(selftest)・診断コマンド・実機で踏んだ罠カタログ |
+| [09-lessons.md](09-lessons.md) | レッスン教材・奏法の判定・学習の記録 |
+| [10-effects.md](10-effects.md) | エフェクターの再現方針・根拠・検証 |
 
 ## 読み方の目安
 

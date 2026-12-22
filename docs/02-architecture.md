@@ -9,12 +9,11 @@
 graph TD
     subgraph App["GuitarTrainer.App(WPF / 本体)"]
         MW[MainWindow<br/>配線・毎フレームtick]
-        GS[GameSession<br/>判定・採点]
-        CTL[Controls<br/>Highway / Fretboard / ChordDiagram / Tuner]
+        CTL[Controls<br/>Highway / Fretboard / ChordDiagram / Tuner<br/>LessonView / BoardView / Knob]
         SET[AppSettings<br/>settings.json]
     end
     subgraph Cli["GuitarTrainer.Cli(検証・診断)"]
-        CMD[selftest / analyze / make-demo<br/>input-test / duplex-test / play-test / pitch-log]
+        CMD[selftest / analyze / make-demo<br/>input-test / duplex-test / monitor-test / play-test / pitch-log]
     end
     subgraph Core["GuitarTrainer.Core(ロジック、依存は NAudio のみ)"]
         subgraph Analysis["Analysis(曲解析)"]
@@ -22,10 +21,18 @@ graph TD
             PE[PracticeExercises]
             DF[DifficultyFilter]
         end
+        subgraph Learning["Learning(教材)"]
+            CU[Curriculum<br/>TabScript / LessonBuilder]
+            PG[Progress<br/>progress.json]
+        end
+        subgraph Game["Game(判定)"]
+            GS[GameSession<br/>判定・採点]
+            PR[PracticeReport<br/>振り返り]
+        end
         subgraph Audio["Audio(リアルタイム)"]
             IE[InputEngine]
-            PL[Player + WSOLA]
-            MON[MonitorEngine + AmpSim]
+            PL[Player + WSOLA + PitchShift]
+            MON[MonitorEngine + PedalBoard<br/>Effects/ と AmpSim]
             PD[PitchDetectorMpm]
             DG[DuplexGuard]
         end
@@ -52,19 +59,24 @@ GuitarTrainer-WPF/
   bin/                         GuitarTrainer.exe / GuitarTrainer.Cli.exe + 依存DLL
   songs/                       ユーザーが置く音源
   cache/                       解析結果 JSON・練習ガイドの生成wav
-  settings.json                アプリ設定と自己ベスト
+  settings.json                アプリ設定・エフェクターボード・自己ベスト
+  progress.json                レッスンの記録
   GuitarTrainer.Core/
     Dsp/                       Fft, Stft(+Spectrogram), Hpss, SlidingMedian
     Analysis/                  AnalysisResult, ChordShapes(運指付き), BeatTracker,
-                               HarmonicFeatures, ChordEstimator, MelodyExtractor,
+                               HarmonicFeatures(クロマ), ChordEstimator,
+                               PitchSalience, MelodyExtractor(採譜),
+                               MusicTheory(調・スケール・KeyEstimator・Transposer),
+                               ScaleForms, TabWriter,
                                FretboardMapper, SongAnalyzer, DifficultyFilter,
                                PracticeExercises
     Audio/                     AudioDecoder, PitchDetectorMpm, LiveChroma,
-                               WsolaSampleProvider, Player, InputEngine,
+                               WsolaSampleProvider, PitchShiftProvider, Player, InputEngine,
                                MonitorEngine, AmpSim(+Biquad), DemoSong, DuplexGuard
-    ProjectPaths.cs
-  GuitarTrainer.App/           MainWindow / GameSession / Controls / AppSettings
-  GuitarTrainer.Cli/           Program.cs(全コマンド+SelfTest)
+    Game/                      GameSession(判定), PracticeReport(振り返り)
+    ProjectPaths.cs, SongLibrary.cs(音源の取り込み)
+  GuitarTrainer.App/           MainWindow / Controls / AppSettings
+  GuitarTrainer.Cli/           Program.cs(全コマンド+SelfTest), SelfTestKeys.cs, Bench.cs
 ```
 
 ## ビルドと成果物
@@ -84,9 +96,9 @@ exe の場所から上へたどり、`GuitarTrainer.sln` / `GuitarTrainer.slnx` 
 ```mermaid
 flowchart LR
     MP3["songs/*.mp3"] --> SA[SongAnalyzer] --> JSON["cache/*.json"]
-    JSON --> DF[DifficultyFilter] --> GS[GameSession]
+    JSON --> DF[DifficultyFilter] --> TR[Transposer] --> GS[GameSession]
     GTR[("ギター<br/>IXO12ライン")] --> IE[InputEngine] --> PD[MPMピッチ+オンセット] --> GS
     IE --> MON[AmpSim モニター] --> OUT[("出力デバイス")]
-    SONG["曲 / ガイド音源"] --> PL[Player+WSOLA] --> OUT
+    SONG["曲 / ガイド音源"] --> PL[Player+WSOLA+移調] --> OUT
     GS --> UI["ハイウェイ / 指板 / スコア"]
 ```

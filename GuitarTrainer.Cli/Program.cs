@@ -9,16 +9,41 @@ Console.OutputEncoding = Encoding.UTF8;
 
 return args switch
 {
-    ["selftest"] => SelfTest.Run(),
+    ["selftest"] => SelfTest.Run(null),
+    ["selftest", var part] => SelfTest.Run(part),
+    ["bench"] => Bench.Run("all"),
+    ["bench", var part] => Bench.Run(part),
+    ["bench", var c, var k] => Bench.Detail(int.Parse(c), int.Parse(k)),
     ["make-demo"] => MakeDemo(),
-    ["analyze", var file, ..] => Analyze(file, args.Contains("--print")),
+    ["analyze", var file, ..] => Analyze(file, args.Contains("--print"), args.Contains("--guitar")),
+    ["tab", var file, ..] => Tab(file, args.Contains("--easy"), ShiftArg(args)),
     ["input-test"] => InputDiag.Run(),
     ["play-test", var file] => PlayTest(file),
+    ["play-test", var file, "--quiet"] => PlayTest(file, quiet: true),
+    ["monitor-test"] => MonitorTest(),
     ["duplex-test"] => DuplexTest(),
     ["pitch-log"] => PitchLog(6),
     ["pitch-log", var sec] => PitchLog(int.TryParse(sec, out var s) ? s : 6),
     _ => Usage(),
 };
+
+static int MonitorTest()
+{
+    // 入力 → エフェクターボード → 出力デバイスの経路を、無音の信号で通す(音は出ない)
+    int bad = 0;
+    foreach (int sr in new[] { 44100, 48000 })
+    {
+        using var m = new MonitorEngine();
+        m.Board.Apply(GuitarTrainer.Core.Audio.Effects.PedalBoard.Presets[^1]);
+        m.Start(sr, null);
+        var block = new float[sr / 100];
+        for (int i = 0; i < 100; i++) { m.Feed(block, block.Length); Thread.Sleep(10); }
+        Console.WriteLine($"{sr}Hz ステレオ → {m.Info} 出力ピーク {m.Board.OutPeak:F4}");
+        if (!m.Running || m.Board.OutPeak > 0.001) bad++;
+    }
+    Console.WriteLine(bad == 0 ? "OK" : "NG");
+    return bad;
+}
 
 static int PitchLog(int seconds)
 {
@@ -185,18 +210,18 @@ static int DuplexTest()
     return 0;
 }
 
-static int PlayTest(string file)
+static int PlayTest(string file, bool quiet = false)
 {
     // 再生フリーズ(ロック順序逆転)の再現テスト:
     // UI スレッド相当の高頻度 Position ポーリングと再生スレッドを同時に走らせ、
     // 途中で変速・シークも行う。デッドロックすればここでハングする。
-    using var player = new Player { Volume = 0.2f };
+    using var player = new Player { Volume = quiet ? 0f : 0.2f };
     player.Load(file);
     Console.WriteLine($"長さ {player.Duration:F1}s / 出力 {player.OutputInfo}");
     player.Play();
     var sw = System.Diagnostics.Stopwatch.StartNew();
     double pos = 0;
-    bool rateChanged = false, seeked = false, diag1 = false, diag2 = false;
+    bool pitched = false, rateChanged = false, seeked = false, diag1 = false, diag2 = false;
     while (sw.Elapsed.TotalSeconds < 4)
     {
         pos = player.Position;   // 毎フレーム相当(5ms間隔 ≒ 200Hz)
@@ -222,6 +247,13 @@ static int PlayTest(string file)
             seeked = true;
             Console.WriteLine($"  2.5s: シーク → 1.0s");
         }
+        if (!pitched && sw.ElapsedMilliseconds > 3000)
+        {
+            double was = player.Position;
+            player.PitchSemitones = 3;
+            pitched = true;
+            Console.WriteLine($"  3.0s: 移調 +3(位置 {was:F2}s → {player.Position:F2}s)");
+        }
         Thread.Sleep(5);
     }
     player.Pause();
@@ -234,12 +266,20 @@ static int Usage()
     Console.WriteLine("""
         GuitarTrainer.Cli — 解析エンジンの自己検証・デモ・単体実行
 
-          selftest                  合成波で DSP/解析部品を自己検証
+          selftest [部分名]         合成波で DSP/解析部品を自己検証(部分名: base / theory / scales / keys /
+                                    transpose / pitchshift / transcribe / tab / import / judge / chordjudge /
+                                    lessons / lessonaudio / technique / strum / progress /
+                                    drives / modulation / dynamics / space / board)
           make-demo                 songs/demo_cgaf.wav を合成(正解進行 C G Am F ×2)
-          analyze <file> [--print]  音源を解析して cache/<name>.json へ
+          bench [fingering|tune-cases|holdout]  12 キー×音域で採譜と運指の精度を測る
+          bench <ケース番号> <半音>  1 ケースの正解と検出を並べて表示
+          analyze <file> [--print] [--guitar]  音源を解析して cache/<name>.json へ
+                                    (--guitar: 低音弦も含むギター単音として採譜)
+          tab <file> [--easy] [--shift=半音]  解析結果(キャッシュ優先)を ASCII TAB で表示
           input-test                入力デバイスの WASAPI/WinMM 総当たり診断
+          monitor-test              入力→エフェクター→出力デバイスの経路を無音で確認
           duplex-test               IXO12 の入出力同時オープン診断
-          play-test <file>          再生エンジンのフリーズ再現テスト
+          play-test <file> [--quiet]  再生エンジンのフリーズ再現テスト(変速・シーク・移調)
           pitch-log [秒]            実弾きのピッチ検出ログ(オクターブ挙動の確認)
         """);
     return 1;
@@ -252,11 +292,15 @@ static int MakeDemo()
     return 0;
 }
 
-static int Analyze(string file, bool print)
+static int ShiftArg(string[] args) =>
+    args.FirstOrDefault(a => a.StartsWith("--shift=")) is { } a && int.TryParse(a[8..], out int k) ? k : 0;
+
+static int Analyze(string file, bool print, bool guitar)
 {
     var sw = System.Diagnostics.Stopwatch.StartNew();
     var result = SongAnalyzer.Analyze(file,
-        (r, msg) => Console.WriteLine($"[{r * 100,5:F1}%] {msg}"));
+        (r, msg) => Console.WriteLine($"[{r * 100,5:F1}%] {msg}"),
+        guitar ? TranscribeTarget.Guitar : TranscribeTarget.Melody);
     var cachePath = ProjectPaths.CachePathFor(Path.GetFileName(file));
     File.WriteAllText(cachePath, result.ToJson());
     Console.WriteLine($"→ {cachePath}({sw.Elapsed.TotalSeconds:F1}秒)");
@@ -264,16 +308,54 @@ static int Analyze(string file, bool print)
     if (print)
     {
         Console.WriteLine($"\nテンポ: {result.Tempo} BPM / {result.Duration}秒 / " +
-                          $"ノート {result.Notes.Count} 個");
+                          $"ノート {result.Notes.Count} 個 / 調 {TabWriter.KeyText(result)} / " +
+                          $"チューニング {result.TuningCents:+0;-0;0} セント");
         Console.WriteLine("コード進行:");
         foreach (var c in result.Chords)
             Console.WriteLine($"  {c.Start,7:F2}-{c.End,7:F2}  {c.Label}");
         Console.WriteLine("メロディー先頭 12 音:");
         foreach (var n in result.Notes.Take(12))
             Console.WriteLine($"  {n.T,7:F2}  {n.Name,-4} {6 - n.StringIndex}弦 " +
-                              $"{n.Fret}f  ({n.D:F2}s)");
+                              $"{n.Fret}f  ポジション {n.Hand}-{n.Hand + 3}f " +
+                              $"{ChordShapes.FingerNames[n.Finger]}  ({n.D:F2}s)");
     }
     return 0;
+}
+
+static int Tab(string file, bool easy, int shift)
+{
+    var result = SongAnalyzer.AnalyzeCached(Path.GetFileName(file),
+        (r, msg) => { if (r >= 1.0) Console.WriteLine($"[{msg}]"); });
+    if (easy) result = DifficultyFilter.Apply(result, Difficulty.Easy);
+    PrintTab(Transposer.Apply(result, shift));
+    return 0;
+}
+
+/// <summary>
+/// 運指の統計 + ASCII TAB(TabWriter)。
+/// 運指の現実味(移動の回数・タイミング)を目視と統計で確認する。
+/// </summary>
+static void PrintTab(AnalysisResult r)
+{
+    var notes = r.Notes;
+    var segs = FretboardMapper.Segments(notes);
+    int fast = 0, maxShift = 0;
+    for (int i = 1; i < segs.Count; i++)
+    {
+        if (notes[segs[i].First].T - notes[segs[i - 1].Last].T < 0.2) fast++;
+        maxShift = Math.Max(maxShift, Math.Abs(segs[i].Hand - segs[i - 1].Hand));
+    }
+    Console.WriteLine($"{r.File}: テンポ {r.Tempo} BPM / ノート {notes.Count} 個 / " +
+                      $"ポジション区間 {segs.Count}(移動 {Math.Max(0, segs.Count - 1)} 回、" +
+                      $"うち 0.2 秒未満 {fast} 回、最大 {maxShift} フレット)");
+    Console.WriteLine("ポジション分布(人差し指のフレット: ノート数): " + string.Join("  ",
+        notes.GroupBy(n => n.Hand).OrderBy(g => g.Key).Select(g => $"{g.Key}f:{g.Count()}")));
+    Console.WriteLine("区間: " + string.Join(" → ", segs.Take(40).Select(s =>
+        $"{s.Start:F1}s {s.Hand}-{s.Pinky}f×{s.Last - s.First + 1}")) +
+        (segs.Count > 40 ? " …" : ""));
+    Console.WriteLine();
+
+    Console.WriteLine(TabWriter.Write(r));
 }
 
 /// <summary>測定ツールを正解既知の合成波で自己検証する。</summary>
@@ -281,7 +363,21 @@ static class SelfTest
 {
     static int _failed;
 
-    public static int Run()
+    /// <summary>part=null で全部。"base" で従来分、または SelfTestKeys.Parts の名前で一部だけ。</summary>
+    public static int Run(string? part)
+    {
+        if (part is null or "base") Base();
+        if (part != "base")
+        {
+            SelfTestKeys.Run(Check, part);
+            SelfTestLessons.Run(Check, part);
+            SelfTestPedals.Run(Check, part);
+        }
+        Console.WriteLine(_failed == 0 ? "\nすべて OK" : $"\nNG {_failed} 件");
+        return _failed == 0 ? 0 : 1;
+    }
+
+    static void Base()
     {
         TestFft();
         TestMpm();
@@ -291,11 +387,10 @@ static class SelfTest
         TestWsola();
         TestAnalysisConstraints();
         TestChordShapes();
+        TestFretboardMapper();
         TestDifficultyFilter();
         TestAmp();
         TestGuide();
-        Console.WriteLine(_failed == 0 ? "\nすべて OK" : $"\nNG {_failed} 件");
-        return _failed == 0 ? 0 : 1;
     }
 
     static void Check(bool ok, string name, string detail = "")
@@ -508,6 +603,7 @@ static class SelfTest
                       (def.Kind == ExerciseKind.Chord
                           ? r.Chords.Count >= 8 && r.Notes.Count == 0
                           : r.Notes.Count >= 15 && r.Chords.Count == 0) &&
+                      r.Notes.All(FretboardMapper.IsValid) &&
                       r.Notes.All(n => n.T + n.D < r.Duration) &&
                       r.Chords.All(c => c.End <= r.Duration);
             Check(ok, def.Title,
@@ -538,6 +634,65 @@ static class SelfTest
         Check(fingeringOk, "全24フォームが4フレット・4本指内の自然なまとまり");
         Check(!ChordShapes.IsNaturalShape([1, 7, -1, -1, -1, -1], [1, 4, 0, 0, 0, 0]),
               "離れすぎたフォームを拒否");
+    }
+
+    static void TestFretboardMapper()
+    {
+        Console.WriteLine("運指DP(ポジション):");
+
+        static List<NoteEvent> Phrase(int[] midis, double start, double gap) =>
+            midis.Select((m, i) => new NoteEvent { T = start + i * gap, D = gap * 0.8, Midi = m })
+                 .ToList();
+        static string Pos(IEnumerable<NoteEvent> ns) =>
+            string.Join(",", ns.Select(n => n.Hand).Distinct());
+
+        // 1) 8f ポジション(人差し指 8〜小指 11)に収まるフレーズ:
+        //    G#3=5弦11 D#4=3弦8 D#5=1弦11 C5=1弦8 F4=3弦10。移動せずに弾けるはず
+        var a = Phrase([56, 63, 75, 72, 75, 63, 72, 63, 65, 65, 63, 65, 63, 72], 0, 0.25);
+        FretboardMapper.Assign(a);
+        Check(a.All(FretboardMapper.IsValid), "弦・フレット・ポジションが整合");
+        Check(a.Select(n => n.Hand).Distinct().Count() == 1,
+              "1ポジションに収まるフレーズは移動しない", $"pos={Pos(a)}");
+        Check(a.Where(n => n.Midi == 63).Select(n => (n.StringIndex, n.Fret)).Distinct().Count() == 1,
+              "同じ音は同じ場所で弾く");
+        Check(a.All(n => n.Finger is >= 1 and <= 4 && n.Finger == n.Fret - n.Hand + 1),
+              "指番号 = フレット − 人差し指 + 1");
+
+        // 2) 速いパッセージ(0.12s 間隔)の途中では動かず、3 秒の休符の後に 1 回だけ移動する
+        var b = Phrase([69, 70, 71, 72, 69, 70, 71, 72], 0, 0.12);        // 5〜8f
+        b.AddRange(Phrase([76, 77, 78, 79, 76, 77, 78, 79], 3.0, 0.12));   // 1弦 12〜15f のみ
+        FretboardMapper.Assign(b);
+        var segs = FretboardMapper.Segments(b);
+        Check(segs.Count == 2 && segs[1].First == 8 && segs[1].Hand == 12,
+              "ポジション移動は休符の後に1回だけ",
+              string.Join(" ", segs.Select(s => $"{s.Hand}-{s.Pinky}f@{s.First}..{s.Last}")));
+
+        // 3) 高いポジション(D#5=1弦11 を含む)の中の E4 は開放弦でなく 3弦9f で取る
+        var c = Phrase([75, 63, 64, 65, 64, 63, 75], 0, 0.25);
+        FretboardMapper.Assign(c);
+        Check(c.All(n => n.Fret > 0) && c.Select(n => n.Hand).Distinct().Count() == 1,
+              "高いポジションでは開放弦を混ぜない", $"pos={Pos(c)} frets=" +
+              string.Join(",", c.Select(n => n.Fret)));
+
+        // 4) 開放ポジションのフレーズ(E4 F4 G4 E4 D4 C4)は開放弦を使い、低い位置に留まる
+        var d = Phrase([64, 65, 67, 64, 62, 60], 0, 0.25);
+        FretboardMapper.Assign(d);
+        Check(d.Any(n => n.Fret == 0) && d.All(n => n.Hand <= 2),
+              "開放ポジションでは開放弦を使う", $"pos={Pos(d)}");
+
+        // 5) hand を持たない旧キャッシュ JSON は読込時に運指が付く
+        const string oldJson = """
+            {"file":"old.wav","duration":1,"tempo":120,"beats":[],"bars":[],"tuning":[],
+             "chords":[],"notes":[{"t":0,"d":0.2,"midi":72,"string":4,"fret":13,"name":"C5"},
+                                  {"t":0.3,"d":0.2,"midi":76,"string":5,"fret":12,"name":"E5"}]}
+            """;
+        var loaded = AnalysisResult.FromJson(oldJson);
+        Check(loaded.Notes.Count == 2 && loaded.Notes.All(FretboardMapper.IsValid),
+              "hand 無しの旧 JSON を読むと運指が付く", $"pos={Pos(loaded.Notes)}");
+        Check(AnalysisResult.FromJson(loaded.ToJson()).Notes
+                  .Zip(loaded.Notes).All(p => p.First.Hand == p.Second.Hand &&
+                                              p.First.Fret == p.Second.Fret),
+              "hand を JSON に保存・復元");
     }
 
     static void TestDifficultyFilter()
@@ -578,9 +733,7 @@ static class SelfTest
               "高速曲を2拍1音まで間引く", $"{original.Notes.Count}→{easy.Notes.Count}");
         Check(easy.Notes.All(n => easy.Beats.Any(b => Math.Abs(b - n.T) < 0.001)),
               "ノートを検出拍へ整列");
-        Check(easy.Notes.All(n => n.Fret is >= 0 and <= MusicNames.MaxFret &&
-                                n.Midi == MusicNames.OpenStrings[n.StringIndex] + n.Fret),
-              "簡略化後の運指を再配置");
+        Check(easy.Notes.All(FretboardMapper.IsValid), "簡略化後の運指(ポジション付き)を再配置");
         Check(easy.Chords.All(c => ChordShapes.IsNaturalShape(
                   c.Frets, ChordShapes.FingersFor(c.Root, c.Quality))),
               "コードを自然なフォームへ正規化");

@@ -45,6 +45,19 @@ public static class Palette
     public static readonly SolidColorBrush ChordBandMiss = Brush("#38E5484D");
     public static readonly SolidColorBrush BeatLine = Brush("#1F8B93A7");
     public static readonly SolidColorBrush BarLine = Brush("#4D8B93A7");
+    public static readonly SolidColorBrush PosBand = Brush("#33B48CFF");        // ポジション帯(紫)
+    public static readonly SolidColorBrush PosBandActive = Brush("#73B48CFF");
+    public static readonly SolidColorBrush PosText = Brush("#D9C8FF");
+    public static readonly SolidColorBrush PosFill = Brush("#1CF5A524");        // 指板のポジション枠
+    public static readonly SolidColorBrush PosFrame = Brush("#8CF5A524");
+    public static readonly SolidColorBrush PosNextFrame = Brush("#66F5A524");
+
+    public static readonly SolidColorBrush ScaleDot = Brush("#D0303644");       // 指板のスケール音
+    public static readonly SolidColorBrush ScaleText = Brush("#A9B1C6");
+
+    /// <summary>指ごとの色(0=開放, 1=人差し指 … 4=小指)。レッスンの図で使う。</summary>
+    public static readonly SolidColorBrush[] Fingers =
+        [Brush("#C8CCD8"), Brush("#4DA3FF"), Brush("#34D17B"), Brush("#F5A524"), Brush("#F07AC0")];
 
     static readonly Typeface Font = new(new FontFamily("Segoe UI, Yu Gothic UI"),
         FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);

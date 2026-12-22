@@ -4,7 +4,7 @@ using NAudio.Wave;
 namespace GuitarTrainer.Core.Audio;
 
 /// <summary>
-/// 曲の再生(NAudio + WSOLA 変速)。出力デバイスは WASAPI から選択でき、
+/// 曲の再生(NAudio + WSOLA 変速 + 移調)。出力デバイスは WASAPI から選択でき、
 /// 失敗時は既定デバイス(WinMM)へフォールバックする。
 ///
 /// ロック規約(フリーズ防止):
@@ -16,6 +16,8 @@ public sealed class Player : IDisposable
 {
     AudioFileReader? _reader;
     WsolaSampleProvider? _wsola;
+    PitchShiftProvider? _shift;
+    int _pitch;
     IWavePlayer? _out;
     readonly object _sync = new();
     readonly object _mapLock = new();
@@ -47,8 +49,7 @@ public sealed class Player : IDisposable
             UnloadCore();
             _reader = new AudioFileReader(path) { Volume = _volume };
             Duration = _reader.TotalTime.TotalSeconds;
-            _wsola = new WsolaSampleProvider(_reader) { Rate = _rate };
-            _wsola.PositionMap += OnMap;
+            BuildSource();
             BuildOutput();
             lock (_mapLock)
             {
@@ -56,6 +57,36 @@ public sealed class Player : IDisposable
                 _playedOffset = 0;
             }
             _pausedPos = 0;
+        }
+    }
+
+    void BuildSource()
+    {
+        if (_shift != null) _shift.PositionMap -= OnMap;
+        _wsola = new WsolaSampleProvider(_reader!);
+        _shift = new PitchShiftProvider(_wsola, _pitch);
+        _shift.PositionMap += OnMap;
+        ApplyRate();
+    }
+
+    void ApplyRate()
+    {
+        if (_wsola is { } w && _shift is { } s) w.Rate = _rate / s.Ratio;
+    }
+
+    /// <summary>音源の移調(半音、−12〜+12)。速さは変わらない。再生中なら位置を保って続行。</summary>
+    public int PitchSemitones
+    {
+        get => _pitch;
+        set
+        {
+            lock (_sync)
+            {
+                value = Math.Clamp(value, -12, 12);
+                if (value == _pitch) return;
+                _pitch = value;
+                if (_reader != null) Rebuild(newSource: true);
+            }
         }
     }
 
@@ -93,7 +124,7 @@ public sealed class Player : IDisposable
         _out.PlaybackStopped += OnStopped;
         try
         {
-            _out.Init(_wsola);
+            _out.Init(_shift);
         }
         catch (Exception ex) when (_out is not WaveOutEvent)
         {
@@ -105,7 +136,7 @@ public sealed class Player : IDisposable
             OutputInfo = "既定のデバイス";
             _out = new WaveOutEvent { DesiredLatency = 150 };
             _out.PlaybackStopped += OnStopped;
-            _out.Init(_wsola);
+            _out.Init(_shift);
         }
     }
 
@@ -141,18 +172,25 @@ public sealed class Player : IDisposable
         {
             _outputDeviceId = deviceId;
             if (_reader == null || _wsola == null) return;
-            bool wasPlaying = IsPlaying;
-            double pos = Position;
-            if (_out != null)
-            {
-                _out.PlaybackStopped -= OnStopped;
-                try { _out.Dispose(); } catch { }
-                _out = null;
-            }
-            BuildOutput();
-            SeekCore(pos);
-            if (wasPlaying) PlayCore();
+            Rebuild(newSource: false);
         }
+    }
+
+    /// <summary>出力(と必要なら加工段)を作り直し、元の位置から続ける。_sync 保持で呼ぶ。</summary>
+    void Rebuild(bool newSource)
+    {
+        bool wasPlaying = IsPlaying;
+        double pos = Position;
+        if (_out != null)
+        {
+            _out.PlaybackStopped -= OnStopped;
+            try { _out.Dispose(); } catch { }
+            _out = null;
+        }
+        if (newSource) BuildSource();
+        BuildOutput();
+        SeekCore(pos);
+        if (wasPlaying) PlayCore();
     }
 
     public void Play()
@@ -166,7 +204,7 @@ public sealed class Player : IDisposable
         if (_out.PlaybackState == PlaybackState.Stopped)
         {
             // Stop 後は GetPosition が 0 に戻るため、対応表を張り直す
-            long produced = _wsola.ProducedFrames;
+            long produced = _shift?.ProducedFrames ?? 0;
             lock (_mapLock)
             {
                 _map.Clear();
@@ -191,7 +229,7 @@ public sealed class Player : IDisposable
         set
         {
             _rate = Math.Clamp(value, 0.25, 1.0);
-            if (_wsola != null) _wsola.Rate = _rate;
+            ApplyRate();
         }
     }
 
@@ -279,6 +317,7 @@ public sealed class Player : IDisposable
         t = Math.Clamp(t, 0, Math.Max(0, Duration - 0.05));
         _reader.CurrentTime = TimeSpan.FromSeconds(t);
         _wsola.Reset(t);
+        _shift?.Reset();
         lock (_mapLock) _map.Clear();
         _pausedPos = t;
     }
@@ -296,11 +335,9 @@ public sealed class Player : IDisposable
             try { _out.Dispose(); } catch { }
             _out = null;
         }
-        if (_wsola != null)
-        {
-            _wsola.PositionMap -= OnMap;
-            _wsola = null;
-        }
+        if (_shift != null) _shift.PositionMap -= OnMap;
+        _shift = null;
+        _wsola = null;
         _reader?.Dispose();
         _reader = null;
         lock (_mapLock)

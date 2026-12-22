@@ -83,7 +83,7 @@ public sealed class AmpSim
                 _cab1.Lowpass(sr, 5500, 0.9);
                 _cab2.Lowpass(sr, 7500, 0.7);
                 _delayMix = 0; _delayFb = 0;
-                _level = 0.55;
+                _level = 0.42;
                 break;
             case AmpPreset.Metal:
                 _gateThr = 0.0035;
@@ -173,19 +173,35 @@ public sealed class Biquad
         _z1 = _z2 = 0;
     }
 
-    public float Process(float x)
+    public float Process(float x) => (float)Run(x);
+
+    public double Run(double x)
     {
         double y = _b0 * x + _z1;
         _z1 = _b1 * x - _a1 * y + _z2;
         _z2 = _b2 * x - _a2 * y;
-        return (float)y;
+        return y;
     }
 
     void Set(double b0, double b1, double b2, double a0, double a1, double a2)
     {
         _b0 = b0 / a0; _b1 = b1 / a0; _b2 = b2 / a0;
-        _a1 = a1 / a0; _a2 = a2 / a0;
-        _z1 = _z2 = 0;
+        _a1 = a1 / a0; _a2 = a2 / a0;   // 状態は消さない(つまみを回している間も音を途切れさせない)
+    }
+
+    /// <summary>アナログ回路の伝達関数 (b0+b1·s+b2·s²)/(a0+a1·s+a2·s²) を双一次変換で写す。2 次専用。</summary>
+    public void Analog(double fs, double b0, double b1, double b2, double a0, double a1, double a2)
+    {
+        double k = 2 * fs, k2 = k * k;
+        Set(b0 + b1 * k + b2 * k2, 2 * (b0 - b2 * k2), b0 - b1 * k + b2 * k2,
+            a0 + a1 * k + a2 * k2, 2 * (a0 - a2 * k2), a0 - a1 * k + a2 * k2);
+    }
+
+    /// <summary>1 + (gain-1)·BP(fc, q)。ジャイレーター EQ の山。gain&lt;1 は逆特性の谷。</summary>
+    public void Resonance(double fs, double fc, double q, double gain)
+    {
+        double w = 2 * fs * Math.Tan(Math.PI * fc / fs), g = Math.Max(gain, 1), c = Math.Max(1 / gain, 1);
+        Analog(fs, w * w, w / q * g, 1, w * w, w / q * c, 1);
     }
 
     public void Lowpass(int sr, double fc, double q = 0.707)

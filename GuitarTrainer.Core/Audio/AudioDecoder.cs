@@ -14,7 +14,7 @@ public static class AudioDecoder
         if (sp.WaveFormat.Channels == 2)
             sp = new StereoToMonoSampleProvider(sp) { LeftVolume = 0.5f, RightVolume = 0.5f };
         else if (sp.WaveFormat.Channels > 2)
-            throw new NotSupportedException($"{sp.WaveFormat.Channels}ch 音源は未対応です(1/2ch のみ)");
+            sp = new DownmixProvider(sp);
         if (sp.WaveFormat.SampleRate != targetSr)
             sp = new WdlResamplingSampleProvider(sp, targetSr);
 
@@ -60,5 +60,26 @@ public static class AudioDecoder
                     $"この形式は読めませんでした: {Path.GetFileName(path)}({first.Message})");
             }
         }
+    }
+}
+
+/// <summary>3ch 以上(5.1ch の動画など)を平均してモノラルにする。</summary>
+sealed class DownmixProvider(ISampleProvider source) : ISampleProvider
+{
+    float[] _buf = [];
+    public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(source.WaveFormat.SampleRate, 1);
+
+    public int Read(float[] buffer, int offset, int count)
+    {
+        int ch = source.WaveFormat.Channels;
+        if (_buf.Length < count * ch) _buf = new float[count * ch];
+        int frames = source.Read(_buf, 0, count * ch) / ch;
+        for (int i = 0; i < frames; i++)
+        {
+            float s = 0;
+            for (int c = 0; c < ch; c++) s += _buf[i * ch + c];
+            buffer[offset + i] = s / ch;
+        }
+        return frames;
     }
 }

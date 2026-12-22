@@ -60,6 +60,24 @@ public static class DemoSong
     public static float[] RenderPluck(double freq, double durationSec) =>
         Pluck(freq, durationSec, 0.997, 0.8, new Random(11));
 
+    /// <summary>
+    /// 音の途中で高さが変わる撥弦(チョーキング・スライド・ビブラートのお手本)。
+    /// semitones(秒) が元の高さからのずれ。録音した 1 音を可変速で読み直す。
+    /// </summary>
+    public static float[] RenderGlide(double freq, double durationSec, Func<double, double> semitones)
+    {
+        var src = RenderPluck(freq, durationSec * 1.6);
+        var o = new float[(int)(Sr * durationSec)];
+        double pos = 0;
+        for (int i = 0; i < o.Length && pos < src.Length - 1; i++)
+        {
+            int k = (int)pos;
+            o[i] = (float)(src[k] + (src[k + 1] - src[k]) * (pos - k));
+            pos += Math.Pow(2, semitones((double)i / Sr) / 12);
+        }
+        return o;
+    }
+
     /// <summary>Karplus-Strong(周期ブロックごとに減衰平均)。</summary>
     static float[] Pluck(double freq, double dur, double decay, double level, Random rng)
     {

@@ -1,159 +1,199 @@
 namespace GuitarTrainer.Core.Analysis;
 
+/// <summary>何を TAB に起こすか。音域と「高い声部を優先するか」が変わる。</summary>
+public enum TranscribeTarget
+{
+    /// <summary>曲の主旋律(歌・リード)。伴奏より高い声部を優先する。</summary>
+    Melody,
+    /// <summary>ギター単体に近い音源の単音フレーズ。6弦開放(E2)から全音域。</summary>
+    Guitar,
+}
+
 /// <summary>
-/// 倍音サリエンスの候補ピークを Viterbi で平滑追跡してメロディーを抽出する
-/// （簡易 Melodia。混合音源から主旋律を追跡する）。
+/// 半音サリエンスを Viterbi で追跡し、アタックで区切ってノート列にする。
+///   1. 状態 = 各半音 + 無音。跳躍ほど高コスト、ただしアタックの瞬間は跳びやすい
+///   2. 音高の変わり目と、同じ音の「弾き直し」(アタック+その音の倍音が増える)で区切る
+///   3. 開始時刻は近くのアタックに吸着させる(解析窓の幅だけ滲むのを戻す)
 /// </summary>
 public static class MelodyExtractor
 {
-    const double JumpW = 0.15;      // 音程ジャンプのコスト/半音(14半音でキャップ)
-    const double VuSwitch = 1.8;    // 有声/無声の切替コスト
+    // しきい値は CLI の bench(12 キー×音域)で調整し、別のランダムフレーズで検証したもの
+    const double Sharp = 3.5;          // サリエンス比の効き(大きいほど各フレームの最大値に従う)
+    const double JumpBase = 2.6;       // 音が変わること自体のコスト
+    const double JumpW = 0.7;          // 跳躍コスト/半音(14 半音で頭打ち)
+    const double AttackEase = 0.13;    // アタックの瞬間は音が変わりやすい
+    const double VuSwitch = 0.4;       // 有音/無音の切替
+    const double Silence = 2.0;        // 鳴っているのに無音とみなすコスト
+    const double FloorRatio = 0.40;    // 無音とみなす、曲の大きな音に対する比(圧縮振幅)
+    const double HighBonus = 0.025;    // Melody: 高い声部を優先
+    const double LowBonus = 0.040;     // Guitar: 倍音より基音を優先
+    const double Attack = 1.6;         // 明確なアタックとみなす強さ
+    const double RiseGuitar = 0.75;    // 弾き直しとみなす倍音の変化。単体音源はアタックだけでほぼ確定
+    const double RiseMelody = 1.15;    // 伴奏つきはドラムと区別するため、増加を要求
+    const int RingDrop = 5;            // アタック無しでこれ以上下がったら伴奏の余韻
+    const double OutOfRegister = 0.25; // Melody: 今の音域から外れた音のコスト/半音
+    const int RegisterWidth = 7;       // 音域の中心からこの半音数までは自由
+    const double MinNote = 0.07;       // 秒
 
-    public static List<NoteEvent> Extract(FrameFeatures feats)
+    public static (int Low, int High) Range(TranscribeTarget t) =>
+        t == TranscribeTarget.Guitar ? (MusicNames.GuitarLow, 86) : (45, 88);
+
+    public static List<NoteEvent> Extract(SalienceMap map, TranscribeTarget target)
     {
-        int T = feats.Cands.Length;
-        if (T == 0) return [];
-        double frameDur = feats.FrameDur;
+        int T = map.Value.Length, N = map.Notes;
+        if (T == 0 || N == 0) return [];
+        double registerBias = target == TranscribeTarget.Melody ? HighBonus : -LowBonus;
 
-        // 無声判定のグローバル閾値: 有音フレーム最大値の 95 パーセンタイル × 0.10
-        var positive = feats.FrameMax.Where(x => x > 0).ToArray();
-        double globalThr = 0;
-        if (positive.Length > 0)
+        var frameMax = map.Value.Select(v => v.Max()).ToArray();
+        var sorted = frameMax.Where(x => x > 0).OrderBy(x => x).ToArray();
+        if (sorted.Length == 0) return [];
+        double floor = FloorRatio * sorted[(int)(0.95 * (sorted.Length - 1))];
+
+        var path = Track(map, frameMax, floor, registerBias, null);
+        if (target == TranscribeTarget.Melody)
         {
-            Array.Sort(positive);
-            globalThr = 0.10 * positive[(int)(0.95 * (positive.Length - 1))];
+            // 歌やリードは数秒の間ほぼ同じ音域に留まる。1 周目で音域をつかみ、
+            // そこから大きく外れた音(歌の切れ目の伴奏やベース)を選びにくくして追い直す。
+            path = Track(map, frameMax, floor, registerBias, LocalRegister(path, map));
         }
 
-        // 状態: [0] = 無声(NaN)、[1..] = 候補ピッチ
-        var stateMidi = new double[T][];
-        var emis = new double[T][];
-        for (int t = 0; t < T; t++)
+        // ---- 区切り: 音高の変化 or 弾き直し
+        double fd = map.FrameDur;
+        var raw = new List<(int State, int A, int B)>();   // [A, B)
+        int start = 0;
+        for (int t = 1; t <= T; t++)
         {
-            var cands = feats.Cands[t];
-            double fm = feats.FrameMax[t];
-            stateMidi[t] = new double[cands.Length + 1];
-            emis[t] = new double[cands.Length + 1];
-            stateMidi[t][0] = double.NaN;
-            emis[t][0] = fm < globalThr ? Math.Log(0.5) : Math.Log(0.05);
-            for (int j = 0; j < cands.Length; j++)
-            {
-                stateMidi[t][j + 1] = cands[j].Midi;
-                // 高い声部をわずかに優遇(メロディーは最上声のことが多い)
-                emis[t][j + 1] = Math.Log(cands[j].Sal / fm + 1e-9) + 0.02 * cands[j].Midi;
-            }
+            bool change = t == T || path[t] != path[start];
+            bool again = !change && path[t] < N && t - start >= 4 && IsReattack(map, t, path[t], target == TranscribeTarget.Guitar ? RiseGuitar : RiseMelody);
+            if (!change && !again) continue;
+            if (path[start] < N) raw.Add((path[start], start, t));
+            start = t;
         }
 
-        static double Trans(double m1, double m2)
+        // ---- 開始をアタックへ吸着(前 90ms / 後 90ms)。直前の音の終わりも合わせる
+        int reach = (int)Math.Round(0.09 / fd);
+        var notes = new List<(int Midi, double Start, double End)>();
+        foreach (var (state, a, b) in raw)
         {
-            bool u1 = double.IsNaN(m1), u2 = double.IsNaN(m2);
-            if (u1 && u2) return 0.0;
-            if (u1 || u2) return -VuSwitch;
-            return -JumpW * Math.Min(Math.Abs(m1 - m2), 14.0);
+            int peak = -1;
+            for (int k = Math.Max(0, a - reach); k <= Math.Min(T - 1, Math.Min(b - 1, a + reach)); k++)
+                if (map.Onset[k] > Attack && (peak < 0 || map.Onset[k] > map.Onset[peak])) peak = k;
+            double s = (peak >= 0 ? peak : a) * fd, e = b * fd;
+            // アタック無しで大きく下がるのは、メロディーが減衰して伴奏の余韻が残っただけ
+            if (target == TranscribeTarget.Melody && peak < 0 && notes.Count > 0 &&
+                s - notes[^1].End < 0.06 && notes[^1].Midi - (map.Low + state) >= RingDrop) continue;
+            if (notes.Count > 0 && notes[^1].End > s) notes[^1] = notes[^1] with { End = s };
+            notes.Add((map.Low + state, s, e));
         }
 
-        var cost = (double[])emis[0].Clone();
-        var backs = new int[T][];
-        for (int t = 1; t < T; t++)
-        {
-            int nPrev = stateMidi[t - 1].Length, nCur = stateMidi[t].Length;
-            var ncost = new double[nCur];
-            backs[t] = new int[nCur];
-            for (int j = 0; j < nCur; j++)
-            {
-                double best = double.MinValue;
-                int bi = 0;
-                for (int i = 0; i < nPrev; i++)
-                {
-                    double c = cost[i] + Trans(stateMidi[t - 1][i], stateMidi[t][j]);
-                    if (c > best) { best = c; bi = i; }
-                }
-                ncost[j] = best + emis[t][j];
-                backs[t][j] = bi;
-            }
-            cost = ncost;
-        }
-
-        var midiTrack = new double[T];
-        int cur = 0;
-        for (int j = 1; j < cost.Length; j++) if (cost[j] > cost[cur]) cur = j;
-        for (int t = T - 1; t >= 0; t--)
-        {
-            midiTrack[t] = stateMidi[t][cur];
-            if (t > 0) cur = backs[t][cur];
-        }
-
-        // 丸め → NaN 保持の中央値フィルタ(幅5)
-        for (int t = 0; t < T; t++)
-            if (!double.IsNaN(midiTrack[t])) midiTrack[t] = Math.Round(midiTrack[t]);
-        midiTrack = MedianFilterNan(midiTrack, 5);
-
-        // 連続同音ラン → ノート化
-        var rawNotes = new List<(int Midi, double Start, double End)>();
-        (int Midi, double Start, double End)? run = null;
-        for (int t = 0; t < T; t++)
-        {
-            double tm = t * frameDur;
-            if (double.IsNaN(midiTrack[t]))
-            {
-                if (run != null) { rawNotes.Add(run.Value); run = null; }
-                continue;
-            }
-            int m = (int)midiTrack[t];
-            if (run != null && run.Value.Midi == m)
-                run = (m, run.Value.Start, tm + frameDur);
-            else
-            {
-                if (run != null) rawNotes.Add(run.Value);
-                run = (m, tm, tm + frameDur);
-            }
-        }
-        if (run != null) rawNotes.Add(run.Value);
-
-        // 短すぎるノートを捨て、同音の微小ギャップを結合
-        var merged = new List<(int Midi, double Start, double End)>();
-        foreach (var n in rawNotes.Where(n => n.End - n.Start >= 0.09))
-        {
-            if (merged.Count > 0 && merged[^1].Midi == n.Midi && n.Start - merged[^1].End < 0.06)
-                merged[^1] = (n.Midi, merged[^1].Start, n.End);
-            else
-                merged.Add(n);
-        }
-
-        // ギター音域へオクターブ移調で収める
+        // 短すぎる音はアタックの滲み。同じ開始時刻に重なったものもここで消える
         var result = new List<NoteEvent>();
-        foreach (var (m0, a, b) in merged)
+        foreach (var (m0, a, b) in notes.Where(n => n.End - n.Start >= MinNote))
         {
             int m = m0;
             while (m < MusicNames.GuitarLow) m += 12;
             while (m > MusicNames.GuitarHigh) m -= 12;
-            result.Add(new NoteEvent
+            if (result.Count > 0 && result[^1].Midi == m && a - (result[^1].T + result[^1].D) < 0.04 &&
+                !NearOnset(map, a))
             {
-                T = Math.Round(a, 3),
-                D = Math.Round(b - a, 3),
-                Midi = m,
-            });
+                result[^1].D = Math.Round(b - result[^1].T, 3);   // アタック無しの分断は 1 音に戻す
+                continue;
+            }
+            result.Add(new NoteEvent { T = Math.Round(a, 3), D = Math.Round(b - a, 3), Midi = m });
         }
         return result;
     }
 
-    static double[] MedianFilterNan(double[] a, int width)
+    /// <summary>Viterbi 追跡。戻り値はフレームごとの半音 index(無音は map.Notes)。</summary>
+    static int[] Track(SalienceMap map, double[] frameMax, double floor, double registerBias, double[]? register)
     {
-        var outp = (double[])a.Clone();
-        int half = width / 2;
-        var buf = new List<double>(width);
-        for (int i = 0; i < a.Length; i++)
+        int T = map.Value.Length, N = map.Notes;
+        var cost = new double[N + 1];
+        var next = new double[N + 1];
+        var back = new int[T][];
+        for (int t = 0; t < T; t++)
         {
-            if (double.IsNaN(a[i])) continue;
-            buf.Clear();
-            for (int k = Math.Max(0, i - half); k <= Math.Min(a.Length - 1, i + half); k++)
-                if (!double.IsNaN(a[k])) buf.Add(a[k]);
-            if (buf.Count > 0)
+            back[t] = new int[N + 1];
+            double ease = map.Onset[t] > Attack || (t + 1 < T && map.Onset[t + 1] > Attack) ? AttackEase : 1.0;
+            for (int j = 0; j <= N; j++)
             {
-                buf.Sort();
-                outp[i] = buf.Count % 2 == 1 ? buf[buf.Count / 2]
-                                             : 0.5 * (buf[buf.Count / 2 - 1] + buf[buf.Count / 2]);
+                double emit = j == N
+                    ? (frameMax[t] < floor ? 0.3 : -Silence)
+                    : Sharp * Math.Log(Math.Max(map.Value[t][j], 1e-6) / Math.Max(frameMax[t], floor))
+                      + registerBias * j
+                      - (register == null ? 0 : OutOfRegister * Math.Max(0, Math.Abs(j - register[t]) - RegisterWidth));
+                if (t == 0) { next[j] = emit; continue; }
+                double best = cost[j];
+                int bi = j;
+                for (int i = 0; i <= N; i++)
+                {
+                    if (i == j) continue;
+                    double c = cost[i] - (i == N || j == N
+                        ? VuSwitch
+                        : (JumpBase + JumpW * Math.Min(Math.Abs(i - j), 14)) * ease);
+                    if (c > best) { best = c; bi = i; }
+                }
+                next[j] = best + emit;
+                back[t][j] = bi;
             }
+            (cost, next) = (next, cost);
         }
-        return outp;
+        var path = new int[T];
+        int cur = Array.IndexOf(cost, cost.Max());
+        for (int t = T - 1; t >= 0; t--)
+        {
+            path[t] = cur;
+            cur = back[t][cur];
+        }
+        return path;
+    }
+
+    /// <summary>前後 6 秒の有音フレームの中央値(=今の音域の中心)。</summary>
+    static double[] LocalRegister(int[] path, SalienceMap map)
+    {
+        int half = (int)(6 / map.FrameDur), T = path.Length, silent = map.Notes;
+        // アタック直後はメロディーが最も目立ち、減衰すると伴奏が残る。直後の 0.1 秒を重く数える
+        var weight = new int[T];
+        for (int t = 0, since = 99; t < T; t++)
+        {
+            since = map.Onset[t] > Attack ? 0 : since + 1;
+            weight[t] = since <= 4 ? 4 : 1;
+        }
+        var count = new int[silent + 1];
+        int voiced = 0;
+        void Move(int t, int d) { if (path[t] < silent) { count[path[t]] += d * weight[t]; voiced += d * weight[t]; } }
+        for (int t = 0; t < Math.Min(T, half); t++) Move(t, 1);
+        var r = new double[T];
+        double last = silent / 2.0;
+        for (int t = 0; t < T; t++)
+        {
+            if (t + half < T) Move(t + half, 1);
+            if (t - half - 1 >= 0) Move(t - half - 1, -1);
+            // 高い側に寄せた分位点。伴奏の混入は主に下側へ外れるため
+            int need = (int)(0.65 * voiced), acc = 0;
+            for (int j = 0; voiced > 0 && j < silent; j++)
+                if ((acc += count[j]) > need) { last = j; break; }
+            r[t] = last;
+        }
+        return r;
+    }
+
+    static bool NearOnset(SalienceMap map, double time)
+    {
+        int c = (int)Math.Round(time / map.FrameDur);
+        for (int k = Math.Max(0, c - 1); k <= Math.Min(map.Onset.Length - 1, c + 1); k++)
+            if (map.Onset[k] > Attack) return true;
+        return false;
+    }
+
+    /// <summary>アタックがあり、かつ「その音の」倍音が増えたか。ドラムだけのアタックでは増えない。</summary>
+    static bool IsReattack(SalienceMap map, int t, int state, double rise)
+    {
+        var o = map.Onset;
+        if (o[t] < Attack || (t > 0 && o[t - 1] > o[t]) || (t + 1 < o.Length && o[t + 1] > o[t])) return false;
+        double before = map.Partial[Math.Max(0, t - 4)][state];
+        double after = 0;
+        for (int k = t; k <= Math.Min(o.Length - 1, t + 4); k++) after = Math.Max(after, map.Partial[k][state]);
+        return after > rise * before;
     }
 }
