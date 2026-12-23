@@ -53,7 +53,7 @@ graph TD
 ## フォルダとファイル
 
 ```
-GuitarTrainer-WPF/
+GuitarTrainer/
   GuitarTrainer.slnx           ソリューション(SDK10 の dotnet new sln は .slnx を作る)
   Directory.Build.props        Release 成果物を bin\ に集約する設定
   bin/                         GuitarTrainer.exe / GuitarTrainer.Cli.exe + 依存DLL
