@@ -34,8 +34,8 @@ Windows 向けのエレキギター練習アプリです。曲を解析してコ
 ## はじめ方
 
 ```powershell
-git clone https://github.com/yy7613/GuitarTrainer-WPF.git
-cd GuitarTrainer-WPF
+git clone https://github.com/yy7613/GuitarTrainer.git
+cd GuitarTrainer
 dotnet build -c Release
 .\bin\GuitarTrainer.exe
 ```
